@@ -32,6 +32,7 @@ IMGLOG = {}
 LAST_PNG = nil
 QUIT_CALLED = false
 _NOW = 1000
+_FREEZE_CLOCK = false
 
 local storage = {}
 function storage:list()
@@ -84,7 +85,10 @@ ctx = {
   storage = storage,
   files = files,
   clock = {
-    millis = function() _NOW = _NOW + 16 return _NOW end,
+    -- FREEZE_CLOCK simulates a host whose millis() never advances
+    -- (several timers silently broke on the device when it didn't).
+    millis = function() if _FREEZE_CLOCK then return _NOW end
+      _NOW = _NOW + 16 return _NOW end,
     now = function() return { epoch_sec = 1000 } end,
   },
   image = {
@@ -207,9 +211,14 @@ def main():
         open("/tmp/ui_frame.png", "wb").write(png)
         r = subprocess.run(["python3", "-c",
                             "from PIL import Image; im=Image.open('/tmp/ui_frame.png'); px=im.load(); "
-                            "print(im.size, px[0,0], px[0,8], px[1,8])"],
+                            "vals=sorted({px[x,y] for y in range(144) for x in range(160)}); "
+                            "print(im.size == (160, 144) and px[0,0] == 0 and vals in ([0, 255], [0, 85, 170, 255]))"],
                            capture_output=True, text=True)
-        check("frame PNG is the test pattern", r.stdout.strip() == "(160, 144) 255 85 170",
+        # 1-bit default dithers to {0, 255}; 8-bit gives {0, 85, 170, 255}.
+        # Either way the frame is the test pattern: 160x144, solid black
+        # row 0 (shade 3, darkest -- GB shade 0 is lightest), and both
+        # black and white present (checker row).
+        check("frame PNG is the test pattern", r.stdout.strip() == "True",
               r.stdout.strip() or r.stderr.strip())
     check("on_draw paints the image", ev("IMGCOUNT")() >= 1, f"imgcount={ev('IMGCOUNT')()}")
 
@@ -220,12 +229,64 @@ def main():
     check("A button reaches the game", gb.read(0xC001) == 1, f"got {gb.read(0xC001)}")
     ev("PUP")(414, 598)
 
+    # --- tap-up-only Start press reaches the game (device regression):
+    # the host reports a plain tap as tap-up with NO gesture and no
+    # preceding "down", and the old play-screen handler only pressed
+    # buttons on "down", so Start/A taps did nothing and games sat on
+    # their title screens. Start zone is x=160..260, y=740..784.
+    # The test ROM selects the buttons group the way real games do
+    # (writing 0x10 to JOYP: P15 low), so 0xFF00 reads 0xD7 while Start
+    # is held, 0xDF when released. (Core and test ROM once shared the
+    # swapped selection value 0x20, hiding scrambled buttons on device;
+    # see tests/test_input.py.)
+    ev("TAPNIL")(210, 762)  # Start, no gesture field
+    ev("TICKS")(1)
+    check("tap-up Start reaches the game", gb.read(0xFF00) == 0xD7,
+          f"got 0x{gb.read(0xFF00):02X}")
+    ev("TICKS")(10)  # release after the minimum press duration
+    # (2 emulated frames of cycles; at 20,000 cycles/tick that is ~8
+    # ticks -- the old ~2-tick release could end before the game's
+    # once-per-frame joypad poll ever saw the press)
+    check("tap-up Start releases", gb.read(0xFF00) == 0xDF,
+          f"got 0x{gb.read(0xFF00):02X}")
+
+    # --- slicing progress + diagnostics: frames and ticks advance, and
+    # the play screen shows them (f/t counters) so a stuck game can be
+    # told apart from a dead tick on the device.
+    check("sliced frames advance", api[b"frames"]() >= 1, f"got {api[b'frames']()}")
+    check("tick counter advances", api[b"ticks"]() >= 30, f"got {api[b'ticks']()}")
+    ev("CLEAR_TEXT")()
+    ev("on_draw")(None, g)
+    texts = ev("TEXTS")()
+    check("status line shows fps", b"fps" in texts, texts[:200])
+    check("status line shows frame/tick diagnostics",
+          f"f{api[b'frames']()} t{api[b'ticks']()}".encode() in texts, texts[:200])
+
     # --- physical keys: ok = A, up = D-pad (no crash)
     ev("KEY")(b"ok", b"down")
     ev("KEY")(b"ok", b"up")
     ev("KEY")(b"up", b"down")
     ev("KEY")(b"up", b"up")
     check("physical keys handled", True)
+
+    # --- frozen clock must not kill the side keys (device regression):
+    # the old 250 ms wall-clock dedupe compared millis() values, so with
+    # a frozen clock every repeat press of a key was deduped forever.
+    rt.globals()[b"_FREEZE_CLOCK"] = True
+    ev("KEY")(b"ok", b"down")
+    ev("TICKS")(1)
+    check("frozen clock: first A press works", gb.read(0xFF00) == 0xDE,
+          f"got 0x{gb.read(0xFF00):02X}")
+    ev("KEY")(b"ok", b"up")
+    ev("TICKS")(10)  # minimum press duration (2 emulated frames) elapses
+    check("frozen clock: A releases", gb.read(0xFF00) == 0xDF,
+          f"got 0x{gb.read(0xFF00):02X}")
+    ev("KEY")(b"ok", b"down")
+    ev("TICKS")(1)
+    check("frozen clock: repeat A press works", gb.read(0xFF00) == 0xDE,
+          f"got 0x{gb.read(0xFF00):02X}")
+    ev("KEY")(b"ok", b"up")
+    rt.globals()[b"_FREEZE_CLOCK"] = False
 
     # --- menu: tap Menu zone, then Save state, Load state, Change ROM
     # Menu rows: y0=240, row height 54. Row 2 Save state centre y=321,
@@ -255,6 +316,35 @@ def main():
     ev("PRESS")(370, 762)  # open menu again
     ev("TAP")(240, 537)   # Change ROM row (row 6)
     check("back on list after exit test", api[b"screen"]() == b"list", str(api[b"screen"]()))
+
+    # --- menu row 8: Display toggle (1-bit is the default, 8-bit on tap)
+    # Row 8 centre y=642 (MENU_Y0=240, row height 54, row 8 at 618..666).
+    check("display defaults to 1-bit", api[b"img_mode"]() == b"gray1",
+          str(api[b"img_mode"]()))
+    ev("TAP")(100, 110)  # reload the ROM
+    check("ROM reloads for display test", api[b"screen"]() == b"play", str(api[b"screen"]()))
+    ev("PRESS")(370, 762)  # open menu
+    ev("CLEAR_TEXT")()
+    ev("on_draw")(None, g)
+    check("menu shows Display row", b"Display: 1-bit" in ev("TEXTS")(),
+          ev("TEXTS")()[:300])
+    ev("TAP")(240, 642)  # Display row (row 8)
+    check("display toggles to 8-bit", api[b"img_mode"]() == b"gray8",
+          str(api[b"img_mode"]()))
+    ev("CLEAR_TEXT")()
+    ev("on_draw")(None, g)
+    check("menu stays open with 8-bit label", b"Display: 8-bit" in ev("TEXTS")(),
+          ev("TEXTS")()[:300])
+    ev("TAP")(240, 642)  # toggle back
+    check("display toggles back to 1-bit", api[b"img_mode"]() == b"gray1",
+          str(api[b"img_mode"]()))
+    ev("TAP")(240, 267)  # Resume row (row 1) closes the menu
+    check("display still 1-bit after menu close", api[b"img_mode"]() == b"gray1",
+          str(api[b"img_mode"]()))
+    # Back to the list: the sections below assume the list screen.
+    ev("PRESS")(370, 762)  # open menu
+    ev("TAP")(240, 537)   # Change ROM row (row 6)
+    check("back on list after display test", api[b"screen"]() == b"list", str(api[b"screen"]()))
 
     # --- empty list is diagnostic; Refresh and Exit are real boxed
     # buttons at y=664..720 (80 px bottom margin), not edge text.

@@ -136,6 +136,41 @@ function GB.new(loader, header)
   local fb = {}
   for i = 1, 160 * 144 do fb[i] = 0 end
 
+  -- Render scratch, allocated once and reused every frame (no per-frame
+  -- or per-scanline allocations in the hot path): bgrow holds the raw
+  -- background colour (0..3) of the current scanline for the sprite
+  -- priority test; trow the decoded 8 pixels of the current tile row;
+  -- lspr the OAM indices covering the current scanline (max 10, OAM
+  -- order); srow/ssx/sattr/spaltab the decoded sprite rows and their
+  -- screen x, attribute byte and palette table.
+  local bgrow, trow, lspr, srow, ssx, sattr, spaltab = {}, {}, {}, {}, {}, {}, {}, {}
+
+  -- True when something the display shows has changed since the last
+  -- render (VRAM, OAM, DMA, or a display register). render_frame()
+  -- clears it; a frame whose picture cannot have changed is skipped
+  -- entirely, so a static title screen costs no render and no PNG.
+  local display_dirty = true
+
+  -- Prefetched operand bytes for the instruction step() is executing
+  -- (the byte after the opcode and the one after that). step() fills
+  -- these from the ROM bank string (or via rd() on the slow path), so
+  -- imm8()/imm16() never do a memory read of their own.
+  local pref_b1, pref_b2 = 0, 0
+
+  -- Cycles left in the run_cycles/run_frame call step() is running
+  -- inside; the HALT fast-forward caps its skip at this so a slice
+  -- never overshoots its budget (see halt_skip).
+  local slice_remaining = 4000
+
+  -- Cached string.byte: the inlined ROM fetch calls it once per
+  -- instruction, and a global lookup there would show up in the profile.
+  local strbyte = string.byte
+
+  -- ROM bank strings for the inlined fetch: bank 0 never changes, the
+  -- switchable bank is refreshed whenever the MBC state changes (see
+  -- refresh_bankstrs, called from mbc_write and load_state).
+  local rom0_str, romx_str = "", ""
+
   -- ROM bank cache (bank number -> 16KB string), max 6 entries
   local bankcache, bankorder = {}, {}
 
@@ -155,6 +190,7 @@ function GB.new(loader, header)
   end
 
   local eff_rom_bank -- forward declaration (defined below, after mbc_write)
+  local refresh_bankstrs -- forward declaration (defined after eff_rom_bank)
 
   local function rom_byte(a) -- a in 0..0x7FFF
     local bank = 0
@@ -172,25 +208,25 @@ function GB.new(loader, header)
   -- Forward declarations (rd/wr used by opcode handlers defined below)
   local rd, wr
 
+  -- Joypad lines P10..P13 for a given selection, as a low nibble
+  -- (active-low: 0 = pressed). Real hardware selection (JOYP $FF00):
+  -- bit 4 (P14) low selects the DIRECTIONS, bit 5 (P15) low selects
+  -- the action BUTTONS -- so games write 0x20 to read directions and
+  -- 0x10 to read buttons. (This was originally swapped here, and the
+  -- homebrew test ROM wrote the same swapped value, so the unit tests
+  -- passed while every real game saw scrambled buttons: Start/A taps
+  -- never appeared in the group the game was polling.) With both
+  -- groups selected the lines are the AND of the two; with neither
+  -- selected all four lines read high.
+  local function joy_lines(sel)
+    local lines = 0x0F
+    if (sel & 0x10) == 0 then lines = lines & (~(joy & 0x0F)) end
+    if (sel & 0x20) == 0 then lines = lines & (~((joy >> 4) & 0x0F)) end
+    return lines & 0x0F
+  end
+
   local function read_joypad()
-    local v = 0xC0 + joy_sel
-    if (joy_sel & 0x20) == 0 then -- directions selected (bit5 low)
-      local d = 0x0F
-      if (joy & 0x01) ~= 0 then d = d - 0x01 end -- right
-      if (joy & 0x02) ~= 0 then d = d - 0x02 end -- left
-      if (joy & 0x04) ~= 0 then d = d - 0x04 end -- up
-      if (joy & 0x08) ~= 0 then d = d - 0x08 end -- down
-      v = v + d
-    end
-    if (joy_sel & 0x10) == 0 then -- buttons selected (bit4 low)
-      local b = 0x0F
-      if (joy & 0x10) ~= 0 then b = b - 0x01 end -- A
-      if (joy & 0x20) ~= 0 then b = b - 0x02 end -- B
-      if (joy & 0x40) ~= 0 then b = b - 0x04 end -- Select
-      if (joy & 0x80) ~= 0 then b = b - 0x08 end -- Start
-      v = v + b
-    end
-    return v & 0xFF
+    return 0xC0 | joy_sel | joy_lines(joy_sel)
   end
 
   rd = function(a)
@@ -284,10 +320,20 @@ function GB.new(loader, header)
     return rom_bank
   end
 
+  -- Refresh the cached bank strings for the inlined ROM fetch. Bank 0
+  -- never changes; the switchable bank follows the MBC state. Called
+  -- once here (the loader is already in place), after every MBC write,
+  -- and after a save state is loaded.
+  refresh_bankstrs = function()
+    rom0_str = get_bank(0) or ""
+    romx_str = get_bank(eff_rom_bank()) or ""
+  end
+  refresh_bankstrs()
+
   wr = function(a, v)
     v = v & 0xFF
-    if a < 0x8000 then mbc_write(a, v); return end
-    if a < 0xA000 then vram[a - 0x8000] = v; return end
+    if a < 0x8000 then mbc_write(a, v); refresh_bankstrs(); return end
+    if a < 0xA000 then vram[a - 0x8000] = v; display_dirty = true; return end
     if a < 0xC000 then
       if mbc == 2 then
         if ram_enable then eram[a - 0xA000] = v & 0x0F; eram_dirty = true end
@@ -301,18 +347,30 @@ function GB.new(loader, header)
     end
     if a < 0xE000 then wram[a - 0xC000] = v; return end
     if a < 0xFE00 then wram[a - 0xE000] = v; return end -- echo RAM
-    if a < 0xFEA0 then oam[a - 0xFE00] = v; return end
+    if a < 0xFEA0 then oam[a - 0xFE00] = v; display_dirty = true; return end
     if a < 0xFF00 then return end
     if a < 0xFF80 then
       local r = a - 0xFF00
-      if r == 0x00 then joy_sel = v & 0x30; return end
+      if r == 0x00 then
+        -- Selecting a group whose button is already held pulls a line
+        -- low, which fires the joypad interrupt just like a press does.
+        local before = joy_lines(joy_sel)
+        joy_sel = v & 0x30
+        if (before & ~joy_lines(joy_sel)) ~= 0 then IF = IF | 0x10 end
+        return
+      end
       if r == 0x04 then div16 = 0; div_acc = 0; return end
       if r == 0x05 then tima = v; return end
       if r == 0x06 then tma = v; return end
       if r == 0x07 then tac = v & 0x07; return end
       if r == 0x0F then IF = v & 0x1F; return end
-      if r == 0x46 then do_dma(v); return end
+      if r == 0x46 then do_dma(v); display_dirty = true; return end
       if r >= 0x10 and r <= 0x26 then return end -- APU: ignore
+      -- Display registers: the picture changes, so the next render
+      -- must run even if VRAM/OAM were untouched (palette, scroll,
+      -- LCDC, window position).
+      if r == 0x40 or r == 0x42 or r == 0x43 or r == 0x47 or r == 0x48
+        or r == 0x49 or r == 0x4A or r == 0x4B then display_dirty = true end
       io[r] = v
       return
     end
@@ -345,14 +403,19 @@ function GB.new(loader, header)
     elseif i == 6 then wr(H * 256 + L, v)
     else A = v end
   end
+  -- Immediate operands come from pref_b1/pref_b2, which step() fills
+  -- when it fetches the opcode (from the ROM bank string on the fast
+  -- path, via rd() otherwise). No memory read happens here, and the
+  -- program counter is the only thing that moves.
   local function imm8()
-    local v = rd(PC)
+    local v = pref_b1
     PC = PC + 1
     return v
   end
   local function imm16()
-    local lo = imm8()
-    return lo + imm8() * 256
+    local lo, hi = pref_b1, pref_b2
+    PC = PC + 2
+    return lo + hi * 256
   end
   local function push(v)
     SP = SP - 1; wr(SP, (v >> 8) & 0xFF)
@@ -496,19 +559,90 @@ function GB.new(loader, header)
   OPS[0x17] = function() A = rl(A); F = F & 0x10; return 4 end
   OPS[0x1F] = function() A = rr(A); F = F & 0x10; return 4 end
 
-  -- Generated regular groups.
+  -- Generated regular groups. Register access in these handlers is an
+  -- if/elseif chain over the captured register index instead of the
+  -- rget()/rset() calls: LD r,r', ALU A,r, INC/DEC r and LD r,n are
+  -- among the hottest instructions, and two function calls per
+  -- instruction showed up in the profile. (rg/ss are constant per
+  -- closure, so exactly one branch runs.) The CB group below is cold
+  -- (0-6% of instructions) and keeps rget()/rset().
   for r = 0, 7 do
     -- INC r (0x04 + r*8), DEC r (0x05 + r*8), LD r,n (0x06 + r*8)
     local rg = r
-    OPS[0x04 + rg * 8] = function() rset(rg, inc8(rget(rg))); return rg == 6 and 12 or 4 end
-    OPS[0x05 + rg * 8] = function() rset(rg, dec8(rget(rg))); return rg == 6 and 12 or 4 end
-    OPS[0x06 + rg * 8] = function() rset(rg, imm8()); return rg == 6 and 12 or 8 end
+    OPS[0x04 + rg * 8] = function() -- INC r
+      local v
+      if rg == 0 then v = inc8(B)
+      elseif rg == 1 then v = inc8(C)
+      elseif rg == 2 then v = inc8(D)
+      elseif rg == 3 then v = inc8(E)
+      elseif rg == 4 then v = inc8(H)
+      elseif rg == 5 then v = inc8(L)
+      elseif rg == 6 then v = inc8(rd(H * 256 + L))
+      else v = inc8(A) end
+      if rg == 0 then B = v
+      elseif rg == 1 then C = v
+      elseif rg == 2 then D = v
+      elseif rg == 3 then E = v
+      elseif rg == 4 then H = v
+      elseif rg == 5 then L = v
+      elseif rg == 6 then wr(H * 256 + L, v)
+      else A = v end
+      return rg == 6 and 12 or 4
+    end
+    OPS[0x05 + rg * 8] = function() -- DEC r
+      local v
+      if rg == 0 then v = dec8(B)
+      elseif rg == 1 then v = dec8(C)
+      elseif rg == 2 then v = dec8(D)
+      elseif rg == 3 then v = dec8(E)
+      elseif rg == 4 then v = dec8(H)
+      elseif rg == 5 then v = dec8(L)
+      elseif rg == 6 then v = dec8(rd(H * 256 + L))
+      else v = dec8(A) end
+      if rg == 0 then B = v
+      elseif rg == 1 then C = v
+      elseif rg == 2 then D = v
+      elseif rg == 3 then E = v
+      elseif rg == 4 then H = v
+      elseif rg == 5 then L = v
+      elseif rg == 6 then wr(H * 256 + L, v)
+      else A = v end
+      return rg == 6 and 12 or 4
+    end
+    OPS[0x06 + rg * 8] = function() -- LD r,n
+      local v = imm8()
+      if rg == 0 then B = v
+      elseif rg == 1 then C = v
+      elseif rg == 2 then D = v
+      elseif rg == 3 then E = v
+      elseif rg == 4 then H = v
+      elseif rg == 5 then L = v
+      elseif rg == 6 then wr(H * 256 + L, v)
+      else A = v end
+      return rg == 6 and 12 or 8
+    end
     -- LD r,r' 0x40..0x7F (except HALT 0x76)
     for s = 0, 7 do
       local ss = s
       if not (rg == 6 and ss == 6) then
         OPS[0x40 + rg * 8 + ss] = function()
-          rset(rg, rget(ss))
+          local v
+          if ss == 0 then v = B
+          elseif ss == 1 then v = C
+          elseif ss == 2 then v = D
+          elseif ss == 3 then v = E
+          elseif ss == 4 then v = H
+          elseif ss == 5 then v = L
+          elseif ss == 6 then v = rd(H * 256 + L)
+          else v = A end
+          if rg == 0 then B = v
+          elseif rg == 1 then C = v
+          elseif rg == 2 then D = v
+          elseif rg == 3 then E = v
+          elseif rg == 4 then H = v
+          elseif rg == 5 then L = v
+          elseif rg == 6 then wr(H * 256 + L, v)
+          else A = v end
           return (rg == 6 or ss == 6) and 8 or 4
         end
       end
@@ -527,7 +661,16 @@ function GB.new(loader, header)
     for g = 0, 7 do
       local gg = g
       OPS[0x80 + gg * 8 + rg] = function()
-        alu[gg + 1](rget(rg))
+        local v
+        if rg == 0 then v = B
+        elseif rg == 1 then v = C
+        elseif rg == 2 then v = D
+        elseif rg == 3 then v = E
+        elseif rg == 4 then v = H
+        elseif rg == 5 then v = L
+        elseif rg == 6 then v = rd(H * 256 + L)
+        else v = A end
+        alu[gg + 1](v)
         return rg == 6 and 8 or 4
       end
     end
@@ -558,32 +701,76 @@ function GB.new(loader, header)
     end
   end
 
-  -- 16-bit loads / inc / dec / add
-  local rr16 = {
-    function() return B * 256 + C end,
-    function() return D * 256 + E end,
-    function() return H * 256 + L end,
-    function() return SP end,
-  }
-  local wr16 = {
-    function(v) B, C = (v >> 8) & 0xFF, v & 0xFF end,
-    function(v) D, E = (v >> 8) & 0xFF, v & 0xFF end,
-    function(v) H, L = (v >> 8) & 0xFF, v & 0xFF end,
-    function(v) SP = v & 0xFFFF end,
-  }
+  -- 16-bit loads / inc / dec / add. The register-pair value is computed
+  -- inline (an if/elseif chain over the captured pair index) and the
+  -- stack push/pop are written out in the PUSH/POP handlers, instead of
+  -- the rr16()/wr16()/push()/pop() calls: PUSH/POP are a large share of
+  -- instructions in some games (Wordyl's delay loop is mostly PUSH/POP).
+  -- push()/pop() below stay for the rarer call/ret/RST/interrupt paths.
   for i = 0, 3 do
     local ii = i
-    OPS[0x01 + ii * 0x10] = function() wr16[ii + 1](imm16()); return 12 end -- LD rr,nn
-    OPS[0x03 + ii * 0x10] = function() wr16[ii + 1]((rr16[ii + 1]() + 1) & 0xFFFF); return 8 end
-    OPS[0x0B + ii * 0x10] = function() wr16[ii + 1]((rr16[ii + 1]() - 1) & 0xFFFF); return 8 end
-    OPS[0x09 + ii * 0x10] = function() add_hl(rr16[ii + 1]()); return 8 end -- ADD HL,rr
+    OPS[0x01 + ii * 0x10] = function() -- LD rr,nn
+      local v = imm16()
+      if ii == 0 then B, C = (v >> 8) & 0xFF, v & 0xFF
+      elseif ii == 1 then D, E = (v >> 8) & 0xFF, v & 0xFF
+      elseif ii == 2 then H, L = (v >> 8) & 0xFF, v & 0xFF
+      else SP = v & 0xFFFF end
+      return 12
+    end
+    OPS[0x03 + ii * 0x10] = function() -- INC rr
+      local v
+      if ii == 0 then v = B * 256 + C + 1
+      elseif ii == 1 then v = D * 256 + E + 1
+      elseif ii == 2 then v = H * 256 + L + 1
+      else v = SP + 1 end
+      v = v & 0xFFFF
+      if ii == 0 then B, C = (v >> 8) & 0xFF, v & 0xFF
+      elseif ii == 1 then D, E = (v >> 8) & 0xFF, v & 0xFF
+      elseif ii == 2 then H, L = (v >> 8) & 0xFF, v & 0xFF
+      else SP = v end
+      return 8
+    end
+    OPS[0x0B + ii * 0x10] = function() -- DEC rr
+      local v
+      if ii == 0 then v = B * 256 + C - 1
+      elseif ii == 1 then v = D * 256 + E - 1
+      elseif ii == 2 then v = H * 256 + L - 1
+      else v = SP - 1 end
+      v = v & 0xFFFF
+      if ii == 0 then B, C = (v >> 8) & 0xFF, v & 0xFF
+      elseif ii == 1 then D, E = (v >> 8) & 0xFF, v & 0xFF
+      elseif ii == 2 then H, L = (v >> 8) & 0xFF, v & 0xFF
+      else SP = v end
+      return 8
+    end
+    OPS[0x09 + ii * 0x10] = function() -- ADD HL,rr
+      local v
+      if ii == 0 then v = B * 256 + C
+      elseif ii == 1 then v = D * 256 + E
+      elseif ii == 2 then v = H * 256 + L
+      else v = SP end
+      add_hl(v)
+      return 8
+    end
     OPS[0xC5 + ii * 0x10] = function() -- PUSH rr (AF for i=3)
-      if ii == 3 then push(A * 256 + (F & 0xF0)) else push(rr16[ii + 1]()) end
+      local v
+      if ii == 0 then v = B * 256 + C
+      elseif ii == 1 then v = D * 256 + E
+      elseif ii == 2 then v = H * 256 + L
+      else v = A * 256 + (F & 0xF0) end
+      SP = SP - 1; wr(SP, (v >> 8) & 0xFF)
+      SP = SP - 1; wr(SP, v & 0xFF)
+      SP = SP & 0xFFFF
       return 16
     end
     OPS[0xC1 + ii * 0x10] = function() -- POP rr
-      local v = pop()
-      if ii == 3 then A, F = (v >> 8) & 0xFF, v & 0xF0 else wr16[ii + 1](v) end
+      local lo = rd(SP); SP = (SP + 1) & 0xFFFF
+      local hi = rd(SP); SP = (SP + 1) & 0xFFFF
+      local v = hi * 256 + lo
+      if ii == 0 then B, C = (v >> 8) & 0xFF, v & 0xFF
+      elseif ii == 1 then D, E = (v >> 8) & 0xFF, v & 0xFF
+      elseif ii == 2 then H, L = (v >> 8) & 0xFF, v & 0xFF
+      else A, F = (v >> 8) & 0xFF, v & 0xF0 end
       return 12
     end
   end
@@ -679,7 +866,7 @@ function GB.new(loader, header)
     OPS[0xC7 + ii * 8] = function() push(PC); PC = ii * 8; return 16 end -- RST n
   end
   OPS[0xCB] = function()
-    local cb = rd(PC); PC = PC + 1
+    local cb = pref_b1; PC = PC + 1
     local fn = OPS_CB[cb]
     if fn then return fn() end
     return 8
@@ -706,14 +893,71 @@ function GB.new(loader, header)
     return 20
   end
 
+  -- When halted with no interrupt pending, jump straight to the next
+  -- event that can wake the CPU, capped at the cycles left in the
+  -- current run_cycles slice. Every interrupt source is one of those
+  -- events — a PPU line boundary (VBlank, LYC, mode 2), the mode-0
+  -- HBlank boundary at dot 252, a DIV tick, or a timer tick — so the
+  -- wake lands on exactly the same cycle as stepping 4 cycles at a
+  -- time; the ~17,500 halted steps per frame collapse to ~150 stops.
+  -- The skip never crosses an event (it stops AT the nearest one), so
+  -- ppu_advance/timer_advance see every boundary exactly as before.
+  local function halt_skip()
+    local sk = slice_remaining
+    if (io[0x40] or 0) & 0x80 ~= 0 then -- LCD on: PPU boundaries matter
+      local d = 456 - line_cyc
+      if d < sk then sk = d end
+      if ly < 144 and line_cyc < 252 then
+        d = 252 - line_cyc
+        if d < sk then sk = d end
+      end
+    end
+    local d = 256 - div_acc -- next DIV tick
+    if d < sk then sk = d end
+    if (tac & 0x04) ~= 0 then -- timer running: next TIMA tick
+      local th = 1024
+      if (tac & 0x03) == 1 then th = 16
+      elseif (tac & 0x03) == 2 then th = 64
+      elseif (tac & 0x03) == 3 then th = 256 end
+      d = th - tima_acc
+      if d < sk then sk = d end
+    end
+    if sk < 1 then sk = 1 end
+    return sk
+  end
+
   local function step()
     if halted then
       -- Wake as soon as any enabled interrupt is pending (even with IME off).
-      if (IE & IF & 0x1F) ~= 0 then halted = false end
-      return 4
+      if (IE & IF & 0x1F) ~= 0 then halted = false; return 4 end
+      return halt_skip()
     end
-    local op = rd(PC)
-    PC = (PC + 1) & 0xFFFF
+    -- Inlined opcode fetch: the opcode and its two operand bytes come
+    -- straight out of the cached ROM bank string, so the common case
+    -- costs one string.byte call instead of rd() -> rom_byte() ->
+    -- get_bank() plus a second/third rd() for the operands. The fast
+    -- path needs all three bytes inside one 16 KB bank string, so it
+    -- only applies away from the bank edges (0x3FFE..0x3FFF and
+    -- 0x7FFE..0x7FFF fall through to the slow path, which prefetches
+    -- the operands with rd() and is exactly as correct).
+    local op
+    local pc = PC
+    if pc < 0x8000 then
+      local bankstr = pc < 0x4000 and rom0_str or romx_str
+      local off = (pc < 0x4000 and pc or pc - 0x4000) + 1
+      local b0, b1, b2 = strbyte(bankstr, off, off + 2)
+      if b0 ~= nil and b2 ~= nil then
+        op = b0
+        pref_b1, pref_b2 = b1, b2
+        PC = (pc + 1) & 0xFFFF
+      end
+    end
+    if op == nil then
+      op = rd(pc)
+      PC = (pc + 1) & 0xFFFF
+      pref_b1 = rd(PC)
+      pref_b2 = rd(PC + 1)
+    end
     local fn = OPS[op]
     local cyc = 4
     if fn then cyc = fn() or 4 end
@@ -812,6 +1056,7 @@ function GB.new(loader, header)
   local function run_cycles(n)
     local done = 0
     while done < n do
+      slice_remaining = n - done
       local c = step()
       advance(c)
       done = done + c
@@ -823,6 +1068,7 @@ function GB.new(loader, header)
     frame_ready = false
     local target = cycles_total + 70224
     while cycles_total < target and not frame_ready do
+      slice_remaining = target - cycles_total
       local c = step()
       advance(c)
     end
@@ -830,9 +1076,23 @@ function GB.new(loader, header)
   end
 
   ------------------------------------------------------------------ PPU: frame render
+  -- Returns true when the framebuffer was actually redrawn. The
+  -- picture only changes when VRAM, OAM, DMA or a display register
+  -- changed (display_dirty, set by wr()); a static screen — a title
+  -- screen, a paused game, a text box — skips the render and the PNG
+  -- encode entirely, which is most of the display cost on the device.
+  -- The background is drawn in tile-row runs (a tile row is decoded
+  -- once into trow and copied 8 pixels at a time, reused while the
+  -- tile id and row repeat), and each sprite's 8-pixel row is decoded
+  -- once per scanline and stamped, instead of one tile_pixel() call
+  -- per pixel and one VRAM read per sprite pixel. The picture produced
+  -- is identical to the old per-pixel loop (same tile decode, same
+  -- sprite priority and 10-per-line limit, same palettes).
   local function render_frame()
     local lcdc = io[0x40] or 0
-    if (lcdc & 0x80) == 0 then return end
+    if (lcdc & 0x80) == 0 then return false end
+    if not display_dirty then return false end
+    display_dirty = false
     local bgp, obp0, obp1 = io[0x47] or 0, io[0x48] or 0, io[0x49] or 0
     local pal_bg = { bgp & 3, (bgp >> 2) & 3, (bgp >> 4) & 3, (bgp >> 6) & 3 }
     local pal_o0 = { obp0 & 3, (obp0 >> 2) & 3, (obp0 >> 4) & 3, (obp0 >> 6) & 3 }
@@ -846,90 +1106,120 @@ function GB.new(loader, header)
     local bg_on = (lcdc & 0x01) ~= 0
     local spr_on = (lcdc & 0x02) ~= 0
     local win_on = (lcdc & 0x20) ~= 0
-
-    -- Tile-row cache: sequential x mostly stays in one tile.
-    local cache_key, cache_b1, cache_b2 = -1, 0, 0
-    local function tile_pixel(map_base, px, py)
-      local tc, tr = (px >> 3) & 31, (py >> 3) & 31
-      local key = map_base + tr * 32 + tc
-      local b1, b2
-      if key == cache_key then
-        b1, b2 = cache_b1, cache_b2
-      else
-        local id = vram[key]
-        local addr
-        if unsigned then addr = id * 16
-        else
-          local sid = id >= 128 and id - 256 or id
-          addr = 0x1000 + sid * 16
-        end
-        local row = (py & 7) * 2
-        b1, b2 = vram[addr + row], vram[addr + row + 1]
-        cache_key, cache_b1, cache_b2 = key, b1, b2
-      end
-      local bit = 7 - (px & 7)
-      return ((b2 >> bit) & 1) * 2 + ((b1 >> bit) & 1)
-    end
+    local wxm7 = wx - 7
 
     for y = 0, 143 do
       local row_base = y * 160
-      -- Sprites covering this line (max 10, OAM order = priority).
-      local line_spr = nil
+      -- Sprites covering this line (max 10, OAM order). Each sprite's
+      -- 8-pixel row is decoded once into srow (with its screen x,
+      -- attribute and palette in ssx/sattr/spaltab).
+      local nls = 0
       if spr_on then
-        line_spr = {}
-        local n = 0
         for i = 0, 39 do
-          local sy = oam[i * 4]
-          local top = sy - 16
+          local top = oam[i * 4] - 16
           if y >= top and y < top + spr_h then
-            n = n + 1
-            line_spr[n] = i
-            if n >= 10 then break end
+            nls = nls + 1
+            local attr = oam[i * 4 + 3]
+            local srow_y = y - top
+            if (attr & 0x40) ~= 0 then srow_y = spr_h - 1 - srow_y end
+            local tile = oam[i * 4 + 2]
+            if spr_h == 16 then tile = tile & 0xFE end
+            local a = tile * 16 + srow_y * 2
+            local b1, b2 = vram[a], vram[a + 1]
+            local base = (nls - 1) * 8
+            local flipx = (attr & 0x20) ~= 0
+            for j = 0, 7 do
+              local bit = flipx and j or (7 - j)
+              srow[base + j + 1] = ((b2 >> bit) & 1) * 2 + ((b1 >> bit) & 1)
+            end
+            ssx[nls] = oam[i * 4 + 1] - 8
+            sattr[nls] = attr
+            spaltab[nls] = (attr & 0x10) ~= 0 and pal_o1 or pal_o0
+            if nls >= 10 then break end
           end
         end
-        if n == 0 then line_spr = nil end
       end
-      local win_active = win_on and y >= wy and (wx - 7) < 160
-      for x = 0, 159 do
-        local color
-        if win_active and x >= wx - 7 then
-          color = tile_pixel(win_map, x - (wx - 7), y - wy)
-        elseif bg_on then
-          color = tile_pixel(bg_map, (x + scx) & 0xFF, (y + scy) & 0xFF)
+      -- Background / window in tile-row runs; bgrow keeps the raw
+      -- background colour per pixel for the sprite priority test.
+      local win_active = win_on and y >= wy and wxm7 < 160
+      local cur_id, cur_prow = -1, -1
+      local x = 0
+      while x < 160 do
+        local is_win = win_active and x >= wxm7
+        if not is_win and not bg_on then
+          -- Background off and no window here: raw colour 0, up to
+          -- the window edge or the end of the line.
+          local n = 160 - x
+          if win_active and x + n > wxm7 then n = wxm7 - x end
+          local fb_i = row_base + x + 1
+          local sh0 = pal_bg[1]
+          for j = 1, n do
+            bgrow[x + j] = 0
+            fb[fb_i] = sh0
+            fb_i = fb_i + 1
+          end
+          x = x + n
         else
-          color = 0
+          local txx, tyy
+          if is_win then txx, tyy = x - wxm7, y - wy
+          else txx, tyy = x + scx, y + scy end
+          local tc = (txx >> 3) & 31
+          local prow = tyy & 7
+          local id = vram[(is_win and win_map or bg_map)
+            + ((tyy >> 3) & 31) * 32 + tc]
+          if id ~= cur_id or prow ~= cur_prow then
+            local addr
+            if unsigned then addr = id * 16
+            else
+              local sid = id >= 128 and id - 256 or id
+              addr = 0x1000 + sid * 16
+            end
+            local r2 = prow * 2
+            local b1, b2 = vram[addr + r2], vram[addr + r2 + 1]
+            for j = 0, 7 do
+              local bit = 7 - j
+              trow[j + 1] = ((b2 >> bit) & 1) * 2 + ((b1 >> bit) & 1)
+            end
+            cur_id, cur_prow = id, prow
+          end
+          local px = txx & 7
+          local n = 8 - px
+          if x + n > 160 then n = 160 - x end
+          if win_active and not is_win and x + n > wxm7 then n = wxm7 - x end
+          local fb_i = row_base + x + 1
+          local t_i = px + 1
+          for j = 1, n do
+            local c = trow[t_i]
+            t_i = t_i + 1
+            bgrow[x + j] = c
+            fb[fb_i] = pal_bg[c + 1]
+            fb_i = fb_i + 1
+          end
+          x = x + n
         end
-        local shade = pal_bg[color + 1]
-        if line_spr then
-          -- Lowest OAM index wins: iterate backwards so index 0 draws last.
-          for si = #line_spr, 1, -1 do
-            local i = line_spr[si]
-            local sx = oam[i * 4 + 1] - 8
-            local px = x - sx
-            if px >= 0 and px < 8 then
-              local tile = oam[i * 4 + 2]
-              local attr = oam[i * 4 + 3]
-              local sy = oam[i * 4] - 16
-              local srow = y - sy
-              if (attr & 0x40) ~= 0 then srow = spr_h - 1 - srow end
-              local tbase = tile
-              if spr_h == 16 then tbase = tile & 0xFE end
-              local a = tbase * 16 + srow * 2
-              local b1, b2 = vram[a], vram[a + 1]
-              local bit = (attr & 0x20) ~= 0 and px or (7 - px)
-              local sc = ((b2 >> bit) & 1) * 2 + ((b1 >> bit) & 1)
-              if sc ~= 0 then
-                if (attr & 0x80) == 0 or color == 0 then
-                  local pal = (attr & 0x10) ~= 0 and pal_o1 or pal_o0
-                  shade = pal[sc + 1]
-                end
+      end
+      -- Sprites, stamped in reverse OAM order so index 0 draws last
+      -- (lowest index wins), exactly as the old per-pixel loop did.
+      for si = nls, 1, -1 do
+        local sx = ssx[si]
+        local attr = sattr[si]
+        local pal = spaltab[si]
+        local behind = (attr & 0x80) ~= 0
+        local base = (si - 1) * 8
+        for j = 0, 7 do
+          local sc = srow[base + j + 1]
+          if sc ~= 0 then
+            local px = sx + j
+            if px >= 0 and px < 160 then
+              if not behind or bgrow[px + 1] == 0 then
+                fb[row_base + px + 1] = pal[sc + 1]
               end
             end
           end
         end
-        fb[row_base + x + 1] = shade
       end
     end
+    return true
   end
 
   ------------------------------------------------------------------ joypad / saves / state
@@ -940,12 +1230,12 @@ function GB.new(loader, header)
     if not bit then return end
     local was = (joy & bit) ~= 0
     if pressed then
+      local before = joy_lines(joy_sel)
       joy = joy | bit
-      if not was then
-        -- Joypad interrupt only when the pressed button is in the selected nibble.
-        local dir = bit <= 0x08 and (joy_sel & 0x20) == 0
-        local btn = bit >= 0x10 and (joy_sel & 0x10) == 0
-        if dir or btn then IF = IF | 0x10 end
+      -- Joypad interrupt when a selected line goes high -> low (a press
+      -- in the unselected group, or a repeat press, does not fire it).
+      if not was and (before & ~joy_lines(joy_sel)) ~= 0 then
+        IF = IF | 0x10
       end
     else
       joy = joy & (~bit)
@@ -1033,6 +1323,8 @@ function GB.new(loader, header)
     for i = 0, 0x7F do io[i] = r8() end
     eram_dirty = true
     frame_ready = false
+    refresh_bankstrs() -- restored MBC state may point at another bank
+    display_dirty = true -- restored VRAM/OAM/registers may differ
     return true
   end
 
@@ -1048,6 +1340,15 @@ function GB.new(loader, header)
     cycles = function() return cycles_total end,
     run_frame = run_frame,
     run_cycles = run_cycles,
+    -- True once a VBlank has completed since the last call; reading it
+    -- clears it. The host uses this to render one frame at a time while
+    -- stepping the CPU in small slices (run_cycles), instead of blocking
+    -- on a whole 70224-cycle frame per tick.
+    frame_ready = function()
+      local r = frame_ready
+      frame_ready = false
+      return r
+    end,
     render = render_frame,
     set_button = set_button,
     save_battery = save_battery,
@@ -1083,11 +1384,18 @@ __mods['gbpng'] = function()
 -- draw command (the host caps a redraw at ~1024 commands).
 --
 -- CRC32 is computed with 16-bit halves so no value exceeds 2^31.
--- Shades: 0 -> 0, 1 -> 85, 2 -> 170, 3 -> 255.
+-- Shades: the framebuffer holds GB shades, 0 = lightest .. 3 = darkest
+-- (after BGP/OBP mapping), while PNG gray is brightness, 0 = black ..
+-- 255 = white. So shade 0 -> 255, 1 -> 170, 2 -> 85, 3 -> 0. This was
+-- originally the other way round, which inverted every frame in both
+-- the 8-bit and the 1-bit encoder (dark text on light ground came out
+-- as light text on dark). The 1-bit encoder thresholds the same GRAY
+-- table, and PNG 1-bit grayscale is 0 = black, 1 = white, so fixing
+-- the table fixes both polarities at once.
 
 local PNG = {}
 
-local GRAY = { 0, 85, 170, 255 }
+local GRAY = { 255, 170, 85, 0 }
 
 -- CRC32 table, stored as hi/lo 16-bit halves (polynomial 0xEDB88320).
 local CRC_HI, CRC_LO = {}, {}
@@ -1279,6 +1587,15 @@ end
 -- Refresh and Exit buttons at y=664..720 (80 px bottom margin). The X4 Pro
 -- has no Back button: exit via the Exit button (ctx:quit()) or the host's
 -- Home pad -> Leave app. No audio: the host has no audio API.
+--
+-- Timing is tick-based, not wall-clock-based: on_tick runs at 100 ms and
+-- the emulator advances in small cycle slices per tick (see
+-- run_budgeted), because a whole Lua frame can block the device thread
+-- for hundreds of ms. All timers (fps, battery, autosave, key dedupe)
+-- count ticks, never ctx.clock:millis(). Button presses are the one
+-- exception: their minimum duration is measured in emulated cycles
+-- (see MIN_PRESS_CYCLES), because what matters is that the game, which
+-- polls the joypad about once per emulated frame, actually sees them.
 
 local GB = require("gbcore")
 local PNG = require("gbpng")
@@ -1298,15 +1615,34 @@ local err = nil
 local gb = nil
 local rom_name, rom_base, rom_title, rom_src = nil, nil, nil, "storage"
 local img = nil              -- current decoded frame image
-local img_mode = "gray8"     -- "gray8" or "gray1" (dithered fallback)
+local img_mode = "gray1"     -- "gray1" or "gray8" (1-bit is the default:
+-- it encodes ~1.8x faster than 8-bit, the PNG is ~8x smaller so the
+-- host decodes it faster, and in a normal (non-gray) frame the host
+-- dithers an 8-bit PNG to 1-bit anyway. The menu offers 8-bit for
+-- the finer dither if the coarser 1-bit look bothers you.)
 local frames = 0
 local fps = 0
-local fps_count, fps_t0 = 0, 0
+local fps_count = 0
 local batt_pct = nil
-local batt_t0, autosave_t0 = 0, 0
 local touch_zone = nil
-local swipe_btn, swipe_release_at = nil, 0
-local last_key, key_held = {}, {}
+-- Tick-based bookkeeping (NOT wall-clock): ctx.clock:millis() is not
+-- guaranteed to advance on the device, and every timer that depended on
+-- it silently broke when it didn't — the side-key 250 ms dedupe made each
+-- key work exactly once, swipe presses never released, fps stayed 0, and
+-- the battery/autosave timers never fired. Ticks are 100 ms by set_tick.
+local tick_count = 0
+local key_held = {}
+-- Minimum press duration, in emulated cycles: two whole frames. A tap
+-- used to release after ~2 ticks, but a tick only advances ~20,000
+-- cycles when the host clock is frozen (and a variable slice otherwise),
+-- so a tap could be over in well under one 70,224-cycle frame -- before
+-- the game's once-per-frame joypad poll ever ran, making the press
+-- invisible. Every press (tap-up, quick down+up, swipe, side key) now
+-- stays down until at least this much emulated time has passed; a real
+-- hold longer than that still releases the moment the finger lifts.
+local MIN_PRESS_CYCLES = 2 * 70224
+local press_since = {}      -- btn -> gb.cycles() when the press started
+local pending_release = {}  -- btn -> cycle at which it may release
 
 -- ROM list layout (480x800): rows start at y=100, 9 rows of 56 px, then a
 -- footer line at y=624 and a real Refresh button at y=664..720, leaving
@@ -1333,8 +1669,8 @@ local ZONES = {
   { x = 160, y = 740, w = 100, h = 44, btn = "start", label = "Start" },
   { x = 300, y = 740, w = 140, h = 44, btn = "menu", label = "Menu" },
 }
-local MENU = { x = 40, y = 180, w = 400, h = 480 }
-local MENU_ROWS = { "Resume", "Save state", "Load state", "Save battery", "Reset game", "Change ROM", "Exit app" }
+local MENU = { x = 40, y = 180, w = 400, h = 526 }
+local MENU_ROWS = { "Resume", "Save state", "Load state", "Save battery", "Reset game", "Change ROM", "Exit app", "Display" }
 local MENU_Y0, MENU_RH = 240, 54
 
 ------------------------------------------------------------------ small helpers
@@ -1457,7 +1793,14 @@ local function load_rom(name, src)
   local sav = ctx.storage:read(base .. ".sav")
   if sav then pcall(function() gb.load_battery(sav) end) end
   frames = 0
-  img_mode = "gray8"
+  -- No button state may leak into the new game: press timestamps are in
+  -- the old core's cycle count, which the new core restarts from zero.
+  press_since = {}
+  pending_release = {}
+  touch_zone = nil
+  key_held = {}
+  -- img_mode is NOT reset here: the display choice survives a ROM
+  -- change (and a Reset from the menu).
   if img then pcall(function() img:release() end) end
   img = nil
   screen = "play"
@@ -1597,40 +1940,123 @@ local function emu_error(m)
   invalidate(true)
 end
 
+-- Run the emulator in small cycle slices instead of whole frames. A
+-- 70224-cycle frame in pure Lua can take hundreds of ms on the ESP32-S3,
+-- and the old loop ran up to 3 whole frames per tick, checking the 50 ms
+-- budget only *between* frames — so one tick could block the Lua thread
+-- for seconds, during which no input was processed and nothing redrew.
+-- The game then looked frozen on its loading/title screen while actually
+-- just advancing imperceptibly. Slices of 4000 cycles keep every tick
+-- short; a frame is rendered (and the screen invalidated) as soon as a
+-- slice completes a VBlank. The time budget uses millis() when it
+-- advances; if the host clock is frozen, a fixed cycle budget applies
+-- instead, and an absolute cap stops a pathological tick either way.
+local SLICE_CYCLES = 4000
+local TIME_BUDGET_MS = 70
+-- Three emulated frames per 100 ms tick (3 * 70224 = 210672 cycles):
+-- the old 60000-cycle cap limited the game to ~8.5 emulated fps even
+-- when the CPU was fast enough for more, because a tick could never
+-- finish a whole frame. The 70 ms wall-clock budget still stops a tick
+-- that runs long, slices stay at 4000 cycles so input stays
+-- responsive, and the display is still refreshed at most once a tick.
+local CYCLE_CAP = 210672
+local FROZEN_BUDGET = 20000
+-- Returns the number of emulated frames completed this tick and
+-- whether any of them actually redrew the framebuffer (render()
+-- returns false for a static picture, in which case there is nothing
+-- new to encode). The frame counters count emulated frames now, not
+-- ticks with a completed frame, so fps is the real emulated rate.
+local function run_budgeted()
+  local t0 = millis()
+  local ran = 0
+  local f0 = gb.frame_count()
+  local rendered = false
+  while ran < CYCLE_CAP do
+    local ok, done = pcall(gb.run_cycles, SLICE_CYCLES)
+    if not ok then emu_error(tostring(done)); return 0, false end
+    ran = ran + (done or 0)
+    if gb.frame_ready() then
+      if gb.render() then rendered = true end
+    end
+    local now = millis()
+    if now > t0 then
+      if now - t0 >= TIME_BUDGET_MS then break end
+    elseif ran >= FROZEN_BUDGET then
+      break -- millis() frozen: fixed cycle budget, no wall clock
+    end
+  end
+  return gb.frame_count() - f0, rendered
+end
+
+-- Button press bookkeeping (see MIN_PRESS_CYCLES). button_down stamps
+-- the emulated cycle count; button_up releases immediately only if the
+-- press has already lasted the minimum, otherwise it schedules the
+-- release and the button stays down in the core. Releases are applied
+-- in on_tick *after* the emulator has run, so the game gets to poll
+-- the joypad with the button still down during that tick.
+local function button_down(btn)
+  if not gb then return end
+  pending_release[btn] = nil
+  if not press_since[btn] then press_since[btn] = gb.cycles() end
+  gb.set_button(btn, true)
+end
+
+local function button_up(btn)
+  if not gb then
+    press_since[btn] = nil
+    pending_release[btn] = nil
+    return
+  end
+  local since = press_since[btn]
+  if since and gb.cycles() - since < MIN_PRESS_CYCLES then
+    pending_release[btn] = since + MIN_PRESS_CYCLES
+  else
+    pending_release[btn] = nil
+    press_since[btn] = nil
+    gb.set_button(btn, false)
+  end
+end
+
+local function process_pending_releases()
+  if not gb then return end
+  local now = gb.cycles()
+  for btn, at in pairs(pending_release) do
+    if now >= at then
+      pending_release[btn] = nil
+      press_since[btn] = nil
+      gb.set_button(btn, false)
+    end
+  end
+end
+
 function on_tick()
+  tick_count = tick_count + 1
   if screen ~= "play" or not gb or menu_open then return end
-  local now = millis()
-  if swipe_btn and now >= swipe_release_at then
-    gb.set_button(swipe_btn, false)
-    swipe_btn = nil
-  end
-  local t0 = now
-  local did = false
-  for _ = 1, 3 do
-    local ok, ready = pcall(gb.run_frame)
-    if not ok then emu_error(tostring(ready)); return end
-    if ready then gb.render(); did = true end
-    if millis() - t0 > 50 then break end
-  end
-  if did then
-    frames = frames + 1
-    fps_count = fps_count + 1
-    encode_frame()
+  local nframes, rendered = run_budgeted()
+  process_pending_releases()
+  if nframes > 0 then
+    frames = frames + nframes
+    fps_count = fps_count + nframes
+    -- Encode when the picture changed, or when there is no image yet.
+    -- A frame can complete before the game has drawn anything (2048's
+    -- first VBlank fires before its first VRAM writes land), and the
+    -- screen must still show something; the framebuffer is already the
+    -- right picture in that case (blank until the first render, current
+    -- afterwards), so encoding it is correct and cheap.
+    if rendered or img == nil then encode_frame() end
     invalidate(frames % FULL_EVERY == 0)
   end
-  now = millis()
-  if now - fps_t0 >= 1000 then
-    fps = fps_count * 1000 // math.max(1, now - fps_t0)
+  -- fps/battery/autosave on tick counts (10 ticks = ~1 s at 100 ms),
+  -- not on millis(): see the note at the top of the file.
+  if tick_count % 10 == 0 then
+    fps = fps_count
     fps_count = 0
-    fps_t0 = now
   end
-  if now - batt_t0 > 30000 then
-    batt_t0 = now
+  if tick_count % 300 == 0 then
     local ok, b = pcall(function() return ctx.device:battery() end)
     if ok and type(b) == "table" and type(b.percent) == "number" then batt_pct = b.percent end
   end
-  if now - autosave_t0 > 60000 then
-    autosave_t0 = now
+  if tick_count % 600 == 0 then
     save_battery_now()
   end
 end
@@ -1641,6 +2067,10 @@ local function draw_zones()
   for _, z in ipairs(ZONES) do
     local pressed = false
     if touch_zone == z then pressed = true end
+    -- press_since covers every input path (tap, hold, swipe, side key)
+    -- for as long as the core button is actually down, including the
+    -- minimum-duration tail after a quick tap.
+    if press_since[z.btn] then pressed = true end
     if key_held then
       for _, b in pairs(key_held) do if b == z.btn then pressed = true end end
     end
@@ -1655,7 +2085,12 @@ end
 
 local function draw_play()
   if img then g:image(img, 0, 28, { w = 480, h = 432 }) end
-  local status = (rom_title or "Game Boy") .. "  " .. fps .. " fps"
+  -- Diagnostics on the play screen: frames completed, fps, and tick
+  -- count. If the game looks stuck, these say whether the emulator is
+  -- advancing (f climbing), the tick is firing at all (t climbing), or
+  -- the frame just never completes (f frozen while t climbs).
+  local status = (rom_title or "Game Boy") .. "  " .. fps .. " fps  f" ..
+    frames .. " t" .. tick_count
   if batt_pct then status = status .. "  batt " .. batt_pct .. "%" end
   if img_mode == "gray1" then status = status .. "  [1-bit]" end
   if err then status = status .. "  " .. err end
@@ -1734,11 +2169,16 @@ local function draw_menu()
   g:rect(MENU.x, MENU.y, MENU.w, MENU.h)
   g:rect(MENU.x + 2, MENU.y + 2, MENU.w - 4, MENU.h - 4)
   ctext(240, MENU.y + 18, rom_title or "Game Boy")
-  ctext(240, MENU.y + 46, "frame " .. frames .. "  " .. fps .. " fps")
+  ctext(240, MENU.y + 46, "frame " .. frames .. "  " .. fps .. " fps  tick " .. tick_count)
   for i, label in ipairs(MENU_ROWS) do
     local y = MENU_Y0 + (i - 1) * MENU_RH
+    local text = label
+    if i == 8 then
+      text = img_mode == "gray1" and "Display: 1-bit (fast)"
+        or "Display: 8-bit (smooth)"
+    end
     g:rect(MENU.x + 16, y, MENU.w - 32, 48)
-    ctext(240, y + 12, label)
+    ctext(240, y + 12, text)
   end
   if msg then ctext(240, MENU.y + MENU.h - 36, msg) end
 end
@@ -1769,7 +2209,26 @@ local function press_button(btn, down)
     end
     return
   end
-  if gb then gb.set_button(btn, down) end
+  if down then button_down(btn) else button_up(btn) end
+end
+
+-- Momentary press for tap-only input: the host often reports a tap as a
+-- bare tap-up with no gesture and no preceding "down" (the same behaviour
+-- that made the ROM-list taps dead before the nil-gesture fix). A tap on
+-- a control zone must still press the button, or Start/A taps on the play
+-- screen do nothing at all and every game sits on its title screen
+-- forever. The press is held for at least MIN_PRESS_CYCLES of emulated
+-- time (button_up schedules the release), so the game's joypad poll is
+-- guaranteed to see it however slowly the emulator is running.
+local function press_momentary(btn)
+  if btn == "menu" then
+    menu_open = not menu_open
+    invalidate()
+    return
+  end
+  button_down(btn)
+  button_up(btn)
+  invalidate()
 end
 
 local function in_button(b, x, y)
@@ -1834,6 +2293,10 @@ local function handle_menu_tap(x, y)
     if img then pcall(function() img:release() end) end
     img = nil
     gb = nil
+    press_since = {}
+    pending_release = {}
+    touch_zone = nil
+    key_held = {}
     menu_open = false
     screen = "list"
     refresh_list()
@@ -1841,6 +2304,12 @@ local function handle_menu_tap(x, y)
     menu_open = false
     exit_app()
     return
+  elseif idx == 8 then
+    -- Display toggle: stays in the menu so the new label is visible
+    -- immediately. The next rendered frame encodes in the new mode.
+    img_mode = img_mode == "gray1" and "gray8" or "gray1"
+    msg = img_mode == "gray1" and "Display: 1-bit (fast)"
+      or "Display: 8-bit (smooth)"
   end
   invalidate()
 end
@@ -1862,21 +2331,22 @@ local function handle_key(ev)
     return false -- let the host offer to leave from the list
   end
   if screen ~= "play" or menu_open then return true end
-  local now = millis()
   if st == "down" then
-    -- Side buttons send more than one event per press: dedupe within 250 ms.
-    if last_key[key] and now - last_key[key] < 250 then return true end
-    last_key[key] = now
+    -- Side buttons send more than one "down" per press: ignore a repeat
+    -- while the key is already held. The old 250 ms wall-clock dedupe
+    -- broke completely if ctx.clock:millis() didn't advance — then every
+    -- later press of the same key was deduped forever (now - last == 0).
+    if key_held[key] then return true end
     local btn = key
     if key == "ok" then btn = "a" end
     if btn == "up" or btn == "down" or btn == "left" or btn == "right" or btn == "a" then
-      if gb then gb.set_button(btn, true) end
+      button_down(btn)
       key_held[key] = btn
       invalidate()
     end
   elseif st == "up" then
     local btn = key_held[key]
-    if btn and gb then gb.set_button(btn, false) end
+    if btn then button_up(btn) end
     key_held[key] = nil
     invalidate()
   end
@@ -1931,13 +2401,19 @@ function on_input(_, ev)
     end
     return true
   elseif phase == "up" then
+    local was_touch = touch_zone ~= nil
     if touch_zone then press_button(touch_zone.btn, false); touch_zone = nil end
     local gs = ev.gesture
     if gs == "swipe_left" or gs == "swipe_right" or gs == "swipe_up" or gs == "swipe_down" then
       local dir = gs:sub(7) -- "left" / "right" / "up" / "down"
-      if gb then gb.set_button(dir, true) end
-      swipe_btn = dir
-      swipe_release_at = millis() + 150
+      press_momentary(dir)
+    elseif not was_touch and (gs == nil or gs == "tap") then
+      -- Tap-up with no preceding "down": the host reports plain taps
+      -- this way. Without this branch a tap on Start/A/D-pad did
+      -- nothing at all on the device, and games sat on their title
+      -- screens forever waiting for a button press that never arrived.
+      local z = zone_at(ev.x, ev.y)
+      if z then press_momentary(z.btn) end
     end
     invalidate()
     return true
@@ -1953,10 +2429,6 @@ function on_load(c)
   S = c.state
   pcall(function() ctx:set_tick(TICK_MS) end)
   refresh_list()
-  local now = millis()
-  fps_t0 = now
-  batt_t0 = now
-  autosave_t0 = now
   if type(S.last_rom) == "string" and S.last_rom ~= "" then
     local ok, errm = load_rom(S.last_rom, S.last_rom_src)
     if not ok then msg = errm end
@@ -1991,5 +2463,7 @@ if rawget(_G, "__TEST") then
     refresh_list = refresh_list,
     storage_total = function() return list_total end,
     seen_names = function() return list_seen end,
+    ticks = function() return tick_count end,
+    frames = function() return frames end,
   }
 end

@@ -91,8 +91,13 @@ def build():
     a.label("wait"); a.ldh_a_n(0x44); a.cp_n(144); a.jr_nz("wait")
     a.label("wait2"); a.ldh_a_n(0x44); a.cp_n(144); a.jr_z("wait2")
     a.ld_hl_nn(0xC000); a.inc_hl_mem()
-    # joypad: select buttons, test A (bit 0)
-    a.ld_a_n(0x20); a.ldh_n_a(0x00)  # 0x20: bit4 low selects buttons
+    # joypad: select buttons, test A (bit 0). Real hardware: bit 5
+    # (P15) low selects the action buttons, so write 0x10; bit 4 (P14)
+    # low (0x20) selects the directions. This ROM originally wrote
+    # 0x20 here -- the same swapped selection the core implemented --
+    # which is why the joypad tests passed while real games, writing
+    # the correct values, saw scrambled buttons.
+    a.ld_a_n(0x10); a.ldh_n_a(0x00)  # 0x10: bit5 low selects buttons
     a.ldh_a_n(0x00); a.and_n(0x01); a.jr_nz("noa")
     a.ld_a_n(1); a.ld_nn_a(0xC001)
     a.label("noa")

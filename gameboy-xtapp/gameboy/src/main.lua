@@ -15,6 +15,15 @@
 -- Refresh and Exit buttons at y=664..720 (80 px bottom margin). The X4 Pro
 -- has no Back button: exit via the Exit button (ctx:quit()) or the host's
 -- Home pad -> Leave app. No audio: the host has no audio API.
+--
+-- Timing is tick-based, not wall-clock-based: on_tick runs at 100 ms and
+-- the emulator advances in small cycle slices per tick (see
+-- run_budgeted), because a whole Lua frame can block the device thread
+-- for hundreds of ms. All timers (fps, battery, autosave, key dedupe)
+-- count ticks, never ctx.clock:millis(). Button presses are the one
+-- exception: their minimum duration is measured in emulated cycles
+-- (see MIN_PRESS_CYCLES), because what matters is that the game, which
+-- polls the joypad about once per emulated frame, actually sees them.
 
 local GB = require("gbcore")
 local PNG = require("gbpng")
@@ -34,15 +43,34 @@ local err = nil
 local gb = nil
 local rom_name, rom_base, rom_title, rom_src = nil, nil, nil, "storage"
 local img = nil              -- current decoded frame image
-local img_mode = "gray8"     -- "gray8" or "gray1" (dithered fallback)
+local img_mode = "gray1"     -- "gray1" or "gray8" (1-bit is the default:
+-- it encodes ~1.8x faster than 8-bit, the PNG is ~8x smaller so the
+-- host decodes it faster, and in a normal (non-gray) frame the host
+-- dithers an 8-bit PNG to 1-bit anyway. The menu offers 8-bit for
+-- the finer dither if the coarser 1-bit look bothers you.)
 local frames = 0
 local fps = 0
-local fps_count, fps_t0 = 0, 0
+local fps_count = 0
 local batt_pct = nil
-local batt_t0, autosave_t0 = 0, 0
 local touch_zone = nil
-local swipe_btn, swipe_release_at = nil, 0
-local last_key, key_held = {}, {}
+-- Tick-based bookkeeping (NOT wall-clock): ctx.clock:millis() is not
+-- guaranteed to advance on the device, and every timer that depended on
+-- it silently broke when it didn't — the side-key 250 ms dedupe made each
+-- key work exactly once, swipe presses never released, fps stayed 0, and
+-- the battery/autosave timers never fired. Ticks are 100 ms by set_tick.
+local tick_count = 0
+local key_held = {}
+-- Minimum press duration, in emulated cycles: two whole frames. A tap
+-- used to release after ~2 ticks, but a tick only advances ~20,000
+-- cycles when the host clock is frozen (and a variable slice otherwise),
+-- so a tap could be over in well under one 70,224-cycle frame -- before
+-- the game's once-per-frame joypad poll ever ran, making the press
+-- invisible. Every press (tap-up, quick down+up, swipe, side key) now
+-- stays down until at least this much emulated time has passed; a real
+-- hold longer than that still releases the moment the finger lifts.
+local MIN_PRESS_CYCLES = 2 * 70224
+local press_since = {}      -- btn -> gb.cycles() when the press started
+local pending_release = {}  -- btn -> cycle at which it may release
 
 -- ROM list layout (480x800): rows start at y=100, 9 rows of 56 px, then a
 -- footer line at y=624 and a real Refresh button at y=664..720, leaving
@@ -69,8 +97,8 @@ local ZONES = {
   { x = 160, y = 740, w = 100, h = 44, btn = "start", label = "Start" },
   { x = 300, y = 740, w = 140, h = 44, btn = "menu", label = "Menu" },
 }
-local MENU = { x = 40, y = 180, w = 400, h = 480 }
-local MENU_ROWS = { "Resume", "Save state", "Load state", "Save battery", "Reset game", "Change ROM", "Exit app" }
+local MENU = { x = 40, y = 180, w = 400, h = 526 }
+local MENU_ROWS = { "Resume", "Save state", "Load state", "Save battery", "Reset game", "Change ROM", "Exit app", "Display" }
 local MENU_Y0, MENU_RH = 240, 54
 
 ------------------------------------------------------------------ small helpers
@@ -193,7 +221,14 @@ local function load_rom(name, src)
   local sav = ctx.storage:read(base .. ".sav")
   if sav then pcall(function() gb.load_battery(sav) end) end
   frames = 0
-  img_mode = "gray8"
+  -- No button state may leak into the new game: press timestamps are in
+  -- the old core's cycle count, which the new core restarts from zero.
+  press_since = {}
+  pending_release = {}
+  touch_zone = nil
+  key_held = {}
+  -- img_mode is NOT reset here: the display choice survives a ROM
+  -- change (and a Reset from the menu).
   if img then pcall(function() img:release() end) end
   img = nil
   screen = "play"
@@ -333,40 +368,123 @@ local function emu_error(m)
   invalidate(true)
 end
 
+-- Run the emulator in small cycle slices instead of whole frames. A
+-- 70224-cycle frame in pure Lua can take hundreds of ms on the ESP32-S3,
+-- and the old loop ran up to 3 whole frames per tick, checking the 50 ms
+-- budget only *between* frames — so one tick could block the Lua thread
+-- for seconds, during which no input was processed and nothing redrew.
+-- The game then looked frozen on its loading/title screen while actually
+-- just advancing imperceptibly. Slices of 4000 cycles keep every tick
+-- short; a frame is rendered (and the screen invalidated) as soon as a
+-- slice completes a VBlank. The time budget uses millis() when it
+-- advances; if the host clock is frozen, a fixed cycle budget applies
+-- instead, and an absolute cap stops a pathological tick either way.
+local SLICE_CYCLES = 4000
+local TIME_BUDGET_MS = 70
+-- Three emulated frames per 100 ms tick (3 * 70224 = 210672 cycles):
+-- the old 60000-cycle cap limited the game to ~8.5 emulated fps even
+-- when the CPU was fast enough for more, because a tick could never
+-- finish a whole frame. The 70 ms wall-clock budget still stops a tick
+-- that runs long, slices stay at 4000 cycles so input stays
+-- responsive, and the display is still refreshed at most once a tick.
+local CYCLE_CAP = 210672
+local FROZEN_BUDGET = 20000
+-- Returns the number of emulated frames completed this tick and
+-- whether any of them actually redrew the framebuffer (render()
+-- returns false for a static picture, in which case there is nothing
+-- new to encode). The frame counters count emulated frames now, not
+-- ticks with a completed frame, so fps is the real emulated rate.
+local function run_budgeted()
+  local t0 = millis()
+  local ran = 0
+  local f0 = gb.frame_count()
+  local rendered = false
+  while ran < CYCLE_CAP do
+    local ok, done = pcall(gb.run_cycles, SLICE_CYCLES)
+    if not ok then emu_error(tostring(done)); return 0, false end
+    ran = ran + (done or 0)
+    if gb.frame_ready() then
+      if gb.render() then rendered = true end
+    end
+    local now = millis()
+    if now > t0 then
+      if now - t0 >= TIME_BUDGET_MS then break end
+    elseif ran >= FROZEN_BUDGET then
+      break -- millis() frozen: fixed cycle budget, no wall clock
+    end
+  end
+  return gb.frame_count() - f0, rendered
+end
+
+-- Button press bookkeeping (see MIN_PRESS_CYCLES). button_down stamps
+-- the emulated cycle count; button_up releases immediately only if the
+-- press has already lasted the minimum, otherwise it schedules the
+-- release and the button stays down in the core. Releases are applied
+-- in on_tick *after* the emulator has run, so the game gets to poll
+-- the joypad with the button still down during that tick.
+local function button_down(btn)
+  if not gb then return end
+  pending_release[btn] = nil
+  if not press_since[btn] then press_since[btn] = gb.cycles() end
+  gb.set_button(btn, true)
+end
+
+local function button_up(btn)
+  if not gb then
+    press_since[btn] = nil
+    pending_release[btn] = nil
+    return
+  end
+  local since = press_since[btn]
+  if since and gb.cycles() - since < MIN_PRESS_CYCLES then
+    pending_release[btn] = since + MIN_PRESS_CYCLES
+  else
+    pending_release[btn] = nil
+    press_since[btn] = nil
+    gb.set_button(btn, false)
+  end
+end
+
+local function process_pending_releases()
+  if not gb then return end
+  local now = gb.cycles()
+  for btn, at in pairs(pending_release) do
+    if now >= at then
+      pending_release[btn] = nil
+      press_since[btn] = nil
+      gb.set_button(btn, false)
+    end
+  end
+end
+
 function on_tick()
+  tick_count = tick_count + 1
   if screen ~= "play" or not gb or menu_open then return end
-  local now = millis()
-  if swipe_btn and now >= swipe_release_at then
-    gb.set_button(swipe_btn, false)
-    swipe_btn = nil
-  end
-  local t0 = now
-  local did = false
-  for _ = 1, 3 do
-    local ok, ready = pcall(gb.run_frame)
-    if not ok then emu_error(tostring(ready)); return end
-    if ready then gb.render(); did = true end
-    if millis() - t0 > 50 then break end
-  end
-  if did then
-    frames = frames + 1
-    fps_count = fps_count + 1
-    encode_frame()
+  local nframes, rendered = run_budgeted()
+  process_pending_releases()
+  if nframes > 0 then
+    frames = frames + nframes
+    fps_count = fps_count + nframes
+    -- Encode when the picture changed, or when there is no image yet.
+    -- A frame can complete before the game has drawn anything (2048's
+    -- first VBlank fires before its first VRAM writes land), and the
+    -- screen must still show something; the framebuffer is already the
+    -- right picture in that case (blank until the first render, current
+    -- afterwards), so encoding it is correct and cheap.
+    if rendered or img == nil then encode_frame() end
     invalidate(frames % FULL_EVERY == 0)
   end
-  now = millis()
-  if now - fps_t0 >= 1000 then
-    fps = fps_count * 1000 // math.max(1, now - fps_t0)
+  -- fps/battery/autosave on tick counts (10 ticks = ~1 s at 100 ms),
+  -- not on millis(): see the note at the top of the file.
+  if tick_count % 10 == 0 then
+    fps = fps_count
     fps_count = 0
-    fps_t0 = now
   end
-  if now - batt_t0 > 30000 then
-    batt_t0 = now
+  if tick_count % 300 == 0 then
     local ok, b = pcall(function() return ctx.device:battery() end)
     if ok and type(b) == "table" and type(b.percent) == "number" then batt_pct = b.percent end
   end
-  if now - autosave_t0 > 60000 then
-    autosave_t0 = now
+  if tick_count % 600 == 0 then
     save_battery_now()
   end
 end
@@ -377,6 +495,10 @@ local function draw_zones()
   for _, z in ipairs(ZONES) do
     local pressed = false
     if touch_zone == z then pressed = true end
+    -- press_since covers every input path (tap, hold, swipe, side key)
+    -- for as long as the core button is actually down, including the
+    -- minimum-duration tail after a quick tap.
+    if press_since[z.btn] then pressed = true end
     if key_held then
       for _, b in pairs(key_held) do if b == z.btn then pressed = true end end
     end
@@ -391,7 +513,12 @@ end
 
 local function draw_play()
   if img then g:image(img, 0, 28, { w = 480, h = 432 }) end
-  local status = (rom_title or "Game Boy") .. "  " .. fps .. " fps"
+  -- Diagnostics on the play screen: frames completed, fps, and tick
+  -- count. If the game looks stuck, these say whether the emulator is
+  -- advancing (f climbing), the tick is firing at all (t climbing), or
+  -- the frame just never completes (f frozen while t climbs).
+  local status = (rom_title or "Game Boy") .. "  " .. fps .. " fps  f" ..
+    frames .. " t" .. tick_count
   if batt_pct then status = status .. "  batt " .. batt_pct .. "%" end
   if img_mode == "gray1" then status = status .. "  [1-bit]" end
   if err then status = status .. "  " .. err end
@@ -470,11 +597,16 @@ local function draw_menu()
   g:rect(MENU.x, MENU.y, MENU.w, MENU.h)
   g:rect(MENU.x + 2, MENU.y + 2, MENU.w - 4, MENU.h - 4)
   ctext(240, MENU.y + 18, rom_title or "Game Boy")
-  ctext(240, MENU.y + 46, "frame " .. frames .. "  " .. fps .. " fps")
+  ctext(240, MENU.y + 46, "frame " .. frames .. "  " .. fps .. " fps  tick " .. tick_count)
   for i, label in ipairs(MENU_ROWS) do
     local y = MENU_Y0 + (i - 1) * MENU_RH
+    local text = label
+    if i == 8 then
+      text = img_mode == "gray1" and "Display: 1-bit (fast)"
+        or "Display: 8-bit (smooth)"
+    end
     g:rect(MENU.x + 16, y, MENU.w - 32, 48)
-    ctext(240, y + 12, label)
+    ctext(240, y + 12, text)
   end
   if msg then ctext(240, MENU.y + MENU.h - 36, msg) end
 end
@@ -505,7 +637,26 @@ local function press_button(btn, down)
     end
     return
   end
-  if gb then gb.set_button(btn, down) end
+  if down then button_down(btn) else button_up(btn) end
+end
+
+-- Momentary press for tap-only input: the host often reports a tap as a
+-- bare tap-up with no gesture and no preceding "down" (the same behaviour
+-- that made the ROM-list taps dead before the nil-gesture fix). A tap on
+-- a control zone must still press the button, or Start/A taps on the play
+-- screen do nothing at all and every game sits on its title screen
+-- forever. The press is held for at least MIN_PRESS_CYCLES of emulated
+-- time (button_up schedules the release), so the game's joypad poll is
+-- guaranteed to see it however slowly the emulator is running.
+local function press_momentary(btn)
+  if btn == "menu" then
+    menu_open = not menu_open
+    invalidate()
+    return
+  end
+  button_down(btn)
+  button_up(btn)
+  invalidate()
 end
 
 local function in_button(b, x, y)
@@ -570,6 +721,10 @@ local function handle_menu_tap(x, y)
     if img then pcall(function() img:release() end) end
     img = nil
     gb = nil
+    press_since = {}
+    pending_release = {}
+    touch_zone = nil
+    key_held = {}
     menu_open = false
     screen = "list"
     refresh_list()
@@ -577,6 +732,12 @@ local function handle_menu_tap(x, y)
     menu_open = false
     exit_app()
     return
+  elseif idx == 8 then
+    -- Display toggle: stays in the menu so the new label is visible
+    -- immediately. The next rendered frame encodes in the new mode.
+    img_mode = img_mode == "gray1" and "gray8" or "gray1"
+    msg = img_mode == "gray1" and "Display: 1-bit (fast)"
+      or "Display: 8-bit (smooth)"
   end
   invalidate()
 end
@@ -598,21 +759,22 @@ local function handle_key(ev)
     return false -- let the host offer to leave from the list
   end
   if screen ~= "play" or menu_open then return true end
-  local now = millis()
   if st == "down" then
-    -- Side buttons send more than one event per press: dedupe within 250 ms.
-    if last_key[key] and now - last_key[key] < 250 then return true end
-    last_key[key] = now
+    -- Side buttons send more than one "down" per press: ignore a repeat
+    -- while the key is already held. The old 250 ms wall-clock dedupe
+    -- broke completely if ctx.clock:millis() didn't advance — then every
+    -- later press of the same key was deduped forever (now - last == 0).
+    if key_held[key] then return true end
     local btn = key
     if key == "ok" then btn = "a" end
     if btn == "up" or btn == "down" or btn == "left" or btn == "right" or btn == "a" then
-      if gb then gb.set_button(btn, true) end
+      button_down(btn)
       key_held[key] = btn
       invalidate()
     end
   elseif st == "up" then
     local btn = key_held[key]
-    if btn and gb then gb.set_button(btn, false) end
+    if btn then button_up(btn) end
     key_held[key] = nil
     invalidate()
   end
@@ -667,13 +829,19 @@ function on_input(_, ev)
     end
     return true
   elseif phase == "up" then
+    local was_touch = touch_zone ~= nil
     if touch_zone then press_button(touch_zone.btn, false); touch_zone = nil end
     local gs = ev.gesture
     if gs == "swipe_left" or gs == "swipe_right" or gs == "swipe_up" or gs == "swipe_down" then
       local dir = gs:sub(7) -- "left" / "right" / "up" / "down"
-      if gb then gb.set_button(dir, true) end
-      swipe_btn = dir
-      swipe_release_at = millis() + 150
+      press_momentary(dir)
+    elseif not was_touch and (gs == nil or gs == "tap") then
+      -- Tap-up with no preceding "down": the host reports plain taps
+      -- this way. Without this branch a tap on Start/A/D-pad did
+      -- nothing at all on the device, and games sat on their title
+      -- screens forever waiting for a button press that never arrived.
+      local z = zone_at(ev.x, ev.y)
+      if z then press_momentary(z.btn) end
     end
     invalidate()
     return true
@@ -689,10 +857,6 @@ function on_load(c)
   S = c.state
   pcall(function() ctx:set_tick(TICK_MS) end)
   refresh_list()
-  local now = millis()
-  fps_t0 = now
-  batt_t0 = now
-  autosave_t0 = now
   if type(S.last_rom) == "string" and S.last_rom ~= "" then
     local ok, errm = load_rom(S.last_rom, S.last_rom_src)
     if not ok then msg = errm end
@@ -727,5 +891,7 @@ if rawget(_G, "__TEST") then
     refresh_list = refresh_list,
     storage_total = function() return list_total end,
     seen_names = function() return list_seen end,
+    ticks = function() return tick_count end,
+    frames = function() return frames end,
   }
 end

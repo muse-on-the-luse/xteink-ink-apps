@@ -239,7 +239,120 @@ r = subprocess.run(["python3", "-c",
                     "print(im.size, px[0,0], px[0,8], px[1,8])"],
                    capture_output=True, text=True)
 out = r.stdout.strip()
-check("rendered PNG decodes", out == "(160, 144) 255 85 170", out or r.stderr.strip())
+# Row 0 is shade 3 (darkest) -> black 0; checker shades 1,2 -> 170,85.
+# (GB shade 0 is lightest; the encoder once had this backwards.)
+check("rendered PNG decodes", out == "(160, 144) 0 170 85", out or r.stderr.strip())
+
+# ---------------- cycle slicing (device tick model) ----------------------------
+# The device advances the CPU in small run_cycles slices per 100 ms tick
+# instead of whole frames: a whole Lua frame can block the ESP32-S3 for
+# hundreds of ms, which froze input and redraws and looked like a stuck
+# loading screen. Slicing must produce exactly the same emulation as
+# run_frame: one VBlank per 70224 cycles, frame_count advancing by 1.
+gb_s = make_gb(build_test_rom())
+total = 0
+slices = 0
+while gb_s.frame_count() == 0 and slices < 100:
+    total += gb_s.run_cycles(4000)
+    slices += 1
+    if gb_s.frame_ready():
+        break
+check("sliced run reaches one frame", gb_s.frame_count() == 1,
+      f"frame_count={gb_s.frame_count()} slices={slices}")
+# First VBlank lands at LY=144, i.e. 144*456 = 65664 cycles into the
+# frame (later frames take the full 70224); a slice may overshoot by <4000.
+check("sliced run takes ~one frame of cycles", 65000 <= total <= 70000,
+      f"total={total}")
+check("frame_ready clears on read", gb_s.frame_ready() is False)
+gb_s.render()
+fb_s = gb_s.fb
+check("sliced frame renders test pattern",
+      all(v == 3 for v in [fb_s[i + 1] for i in range(160)]),
+      f"row0 set={set(fb_s[i + 1] for i in range(160))}")
+# Slicing across a frame boundary: a second frame completes the same way.
+while gb_s.frame_count() == 1 and slices < 200:
+    total += gb_s.run_cycles(4000)
+    slices += 1
+    if gb_s.frame_ready():
+        break
+check("sliced run reaches a second frame", gb_s.frame_count() == 2,
+      f"frame_count={gb_s.frame_count()}")
+
+# ---------------- HALT fast-forward -------------------------------------------
+# A game that HALTs waiting for VBlank spends ~97% of its steps halted.
+# halt_skip() jumps to the next event (line/mode boundary, DIV or timer
+# tick) instead of stepping 4 cycles at a time; the wake must land on
+# exactly the same cycle, so a sliced run and whole-frame runs must
+# agree on frame_count, cycles (within one slice of overshoot), the
+# VBlank wake counter (within 1: the last slice may run past the VBlank
+# and service its interrupt, whole-frame runs stop at it), and the
+# rendered picture.
+def build_halt_rom():
+    a = Asm()
+    a.ld_a_n(0xE4); a.ldh_n_a(0x47)          # BGP = 11100100
+    a.ld_a_n(0x91); a.ldh_n_a(0x40)          # LCDC on, BG on
+    # tile 1 @ 0x8010: 16 x 0xFF (solid colour 3); tilemap row 0 = tile 1
+    a.ld_hl_nn(0x8010); a.ld_b_n(16); a.ld_a_n(0xFF)
+    a.label("t1"); a.ld_hl_a(); a.dec_b(); a.jr_nz("t1")
+    a.ld_hl_nn(0x9800); a.ld_b_n(32); a.ld_a_n(0x01)
+    a.label("m1"); a.ld_hl_a(); a.dec_b(); a.jr_nz("m1")
+    a.ld_a_n(0); a.ld_nn_a(0xC000)           # wake counter = 0
+    a.ld_a_n(0x01); a.ld_nn_a(0xFFFF)        # IE = VBlank only
+    a.emit(0xFB)                            # EI
+    a.label("loop"); a.halt()
+    a.ld_hl_nn(0xC000); a.inc_hl_mem()       # counter++ per VBlank wake
+    a.emit(0x18); a._rel("loop")             # JR loop
+    a.resolve()
+    rom = bytearray(build_rom(a))
+    rom[0x40] = 0xD9                         # RETI at the VBlank vector
+    return bytes(rom)
+
+def fb_list(g):
+    return [g.fb[i + 1] for i in range(160 * 144)]
+
+halt_rom = build_halt_rom()
+gb_h1 = make_gb(halt_rom)
+for _ in range(5):
+    gb_h1.run_frame()
+    gb_h1.render()
+gb_h2 = make_gb(halt_rom)
+while gb_h2.frame_count() < 5:
+    gb_h2.run_cycles(4000)
+gb_h2.render()
+check("halt: sliced and whole-frame agree on frame_count",
+      gb_h1.frame_count() == gb_h2.frame_count() == 5,
+      f"{gb_h1.frame_count()} vs {gb_h2.frame_count()}")
+check("halt: cycles agree within one slice",
+      abs(gb_h1.cycles() - gb_h2.cycles()) <= 4100,
+      f"{gb_h1.cycles()} vs {gb_h2.cycles()}")
+check("halt: VBlank wake counter agrees within 1",
+      abs(wram(gb_h1, 0xC000) - wram(gb_h2, 0xC000)) <= 1,
+      f"{wram(gb_h1, 0xC000)} vs {wram(gb_h2, 0xC000)}")
+check("halt: wake counter advances (game is not stuck halted)",
+      wram(gb_h2, 0xC000) >= 4, f"got {wram(gb_h2, 0xC000)}")
+check("halt: rendered picture identical",
+      fb_list(gb_h1) == fb_list(gb_h2))
+check("halt: row 0 solid colour 3",
+      all(v == 3 for v in fb_list(gb_h2)[:160]))
+
+# ---------------- dirty render -------------------------------------------------
+# render() returns whether it redrew: a second render with no intervening
+# VRAM/OAM/display-register write is skipped, and any such write makes
+# the next render run again. (A static title screen then costs no render
+# and no PNG on the device.)
+gb_d = make_gb(build_test_rom())
+for _ in range(2):
+    gb_d.run_frame()
+check("dirty: first render runs", gb_d.render() is True)
+check("dirty: second render skipped", gb_d.render() is False)
+check("dirty: third render skipped", gb_d.render() is False)
+gb_d.write(0x8000, gb_d.read(0x8000))  # same VRAM value back: still dirty
+check("dirty: VRAM write re-arms render", gb_d.render() is True)
+check("dirty: render skipped again after", gb_d.render() is False)
+gb_d.write(0xFF47, 0xE4)               # palette register write re-arms
+check("dirty: palette write re-arms render", gb_d.render() is True)
+gb_d.write(0xFF40, 0x00)               # LCDC off
+check("dirty: LCD-off render returns false", gb_d.render() is False)
 
 # ---------------- joypad -------------------------------------------------------
 # NOTE: lupa with encoding=None passes Python str as a non-string object, so

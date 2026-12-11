@@ -15,7 +15,10 @@ architecture knowledge; it contains no code copied from any existing emulator.
   (generated bundle), `manifest.json`, `icon.png`.
 - `tools/split_rom.py` — splits ROMs over 256 KB into 16 KB bank files.
 - `tests/` — CPU/PPU unit tests (`test_gb.py`), mocked-host UI tests
-  (`test_ui.py`), real-ROM play-tests (`playtest_roms.py`), and the
+  (`test_ui.py`), input/palette regression tests (`test_input.py`:
+  JOYP hardware semantics, BGP/OBP + PNG shade polarity, and real ROMs
+  driven end-to-end through host-style pointer/key events), real-ROM
+  play-tests (`playtest_roms.py`), and the
   open-source test ROMs themselves (`tests/roms/`, see its README for
   licences). No ROM is bundled into the `.xtapp`.
 - `build.sh` — rebuilds everything, runs the tests, packs and verifies.
@@ -77,6 +80,10 @@ button at the bottom of the list screen (well inside the screen edge).
 - **On-screen:** D-pad (left), A / B (right), Select / Start / Menu (bottom).
   Touch buttons are hold-to-press; sliding your finger between them works.
 - **Swipes:** swipe in any direction for a momentary D-pad press.
+- Every press — tap, swipe, side key, or a quick touch — is held for at
+  least two emulated frames, however fast you tap, so the game's
+  once-per-frame joypad poll always sees it even at low frame rates.
+  Holding a button longer still works as expected.
 - **Side buttons:** up / down / left / right = D-pad, OK = A. (The side
   buttons send duplicate events; the app dedupes them.)
 - **Menu:** Resume, Save state, Load state, Save battery, Reset game,
@@ -98,10 +105,11 @@ button at the bottom of the list screen (well inside the screen edge).
 - Full DMG CPU (all 256 + 256 CB opcodes), timer, interrupts, LCD/PPU with
   background, window and sprites, scrolling, flipping and priority, joypad,
   DMA, MBC1/2/3/5 with battery RAM, save states.
-- Display: 160×144 rendered at 4 shades, scaled 3× to 480×432. The frame is
-  encoded as a small grayscale PNG and decoded by the host (one draw call —
-  per-pixel drawing is not possible on this host). A dithered 1-bit PNG is
-  used automatically if the 8-bit PNG fails to decode.
+- Display: 160×144 rendered at 4 shades (GB shade 0 lightest, 3 darkest,
+  BGP/OBP palettes applied), scaled 3× to 480×432. The frame is encoded
+  as a small grayscale PNG and decoded by the host (one draw call —
+  per-pixel drawing is not possible on this host). A dithered 1-bit PNG
+  is the default (menu: Display → 8-bit for the finer dither).
 - Speed: see "Performance" below. Turn-based games (2048, GB-Wordyl,
   Pokémon-style) are the realistic fit; fast action games will feel sluggish.
   A full e-ink refresh runs every 30 frames to clear ghosting.
@@ -110,29 +118,107 @@ button at the bottom of the list screen (well inside the screen edge).
 
 ## Performance (measured on PC, Lua 5.5 via lupa)
 
-Per-frame costs on this PC, averaged over 3,600 emulated frames per ROM
-(`tests/playtest_roms.py`, final run 8 Dec 2026):
+Per-frame costs from `tests/bench.py` (600 emulated frames per ROM after
+warm-up), before → after the 10 Dec 2026 speed work. "Full" is the cost
+of one displayed frame (core + render + PNG); the app now defaults to
+the 1-bit PNG, so the 1-bit column is the one that matters on device.
 
-| ROM | CPU + timing | PPU render | PNG encode | Core + render |
-| --- | --- | --- | --- | --- |
-| 2048 | 6.3 ms | 5.2 ms | 6.9 ms | 11.5 ms |
-| Tobu Tobu Girl | 7.4 ms | 5.8 ms | 7.6 ms | 13.2 ms |
-| GB-Wordyl | 6.2 ms | 5.7 ms | 7.0 ms | 11.9 ms |
-| Tuff | 7.6 ms | 5.8 ms | 8.3 ms | 13.3 ms |
+| ROM | Core | Render | PNG 8-bit | PNG 1-bit | Full (1-bit) | PC fps |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2048 | 4.72 → 0.46 ms | 3.52 → 2.09 ms | 4.88 → 4.98 ms | 2.81 → 2.91 ms | 11.05 → 5.46 ms | 90 → 183 |
+| Tobu Tobu Girl | 6.45 → 1.65 ms | 3.60 → 2.03 ms | 4.87 → 4.93 ms | 2.70 → 2.75 ms | 12.75 → 6.43 ms | 78 → 156 |
+| GB-Wordyl | 5.06 → 1.51 ms | 3.74 → 1.99 ms | 4.87 → 4.96 ms | 2.78 → 2.81 ms | 12.58 → 6.31 ms | 79 → 158 |
+| Tuff | 5.69 → 1.33 ms | 6.45 → 2.18 ms | 4.84 → 4.89 ms | 2.70 → 2.69 ms | 14.84 → 6.20 ms | 67 → 161 |
+| **Average** | **5.48 → 1.24 ms** | **4.33 → 2.07 ms** | **4.86 → 4.94 ms** | **2.75 → 2.79 ms** | **12.56 → 6.10 ms** | **80 → 164** |
 
-The emulator runs a full Game Boy frame per tick on a 100 ms timer (up to
-3 frames per tick if budget allows, capped at 50 ms of emulation per tick).
-On the ESP32-S3 the interpreted Lua core runs several times slower than on
-this PC, so expect roughly **4–8 fps effective** on the device — the
-100 ms tick is the floor, and the e-ink panel cannot show more anyway.
+What each change gave (PC, average across the four ROMs — the HALT
+figure is measured with the fast-forward disabled, the rest by
+before/after):
+- **HALT fast-forward — the big one.** Games spend 42–97% of their steps
+  halted waiting for the next interrupt; skipping straight to the next
+  event (line/mode boundary, DIV or timer tick) instead of stepping
+  4 cycles at a time took the core from 5.44 ms to 1.24 ms (2048:
+  4.94 → 0.46 ms, 10×; Tobu 3.8×, Wordyl 3.2×, Tuff 4.3×). The wake
+  lands on exactly the same cycle, so behaviour is unchanged — verified
+  by a dedicated test (`test_gb.py`, "halt: …") that runs a
+  HALT-waiting ROM both sliced and whole-frame and compares frame
+  count, cycles, wake counter and the rendered picture.
+- **Render rewrite — 2.1×.** Background in tile-row runs (a tile row
+  decoded once into a reused table and copied 8 pixels at a time,
+  reused while the tile id and row repeat), each sprite's row decoded
+  once per scanline and stamped, no per-pixel function calls and no
+  per-frame allocations: 4.33 → 2.07 ms for a frame that actually
+  redraws. A whole-frame **dirty flag** skips the render (and the PNG)
+  entirely when VRAM, OAM, DMA or a display register hasn't changed —
+  worth ~nothing during active play (these games rewrite something
+  every frame) but everything on a static title screen, pause screen
+  or text box. There is one subtlety: a frame can complete before the
+  game has drawn anything (2048's first VBlank fires before its first
+  VRAM writes), so the app still encodes a frame when there is no
+  image yet — otherwise the screen would stay blank.
+- **1-bit PNG is now the default** (menu: Display → 8-bit for the finer
+  dither). The 1-bit encode is ~2.8 ms vs ~4.9 ms for 8-bit and the PNG
+  is ~3 KB vs ~23 KB, so the host decodes it faster too — about
+  2.1 ms saved per displayed frame. In a normal (non-gray) frame the
+  host dithers an 8-bit PNG to 1-bit anyway, so the visible difference
+  is a coarser dither pattern. The PNG encoder itself is unchanged
+  (8-bit 4.86 → 4.94 ms, 1-bit 2.75 → 2.79 ms — noise).
+- **Inlined opcode fetch and register access — ~nothing on real ROMs.**
+  The opcode and its two operand bytes now come straight out of the
+  cached ROM bank string instead of `rd()` → `rom_byte()` →
+  `get_bank()` plus a `rd()` per operand, and the hot handlers (LD r,r′,
+  ALU A,r, INC/DEC r, LD r,n, PUSH/POP, LD/INC/DEC rr) use if/elseif
+  chains over the captured register index instead of `rget()`/`rset()`/
+  `rr16()`/`wr16()`/`push()`/`pop()` calls. Measured with the HALT
+  fast-forward disabled, the core moved only 5.48 → 5.44 ms: these
+  games spend so much of their time halted that the per-instruction
+  savings barely register. Tight non-halting loops improve ~5%
+  (micro-benchmarks in `tests/bench.py`), and a game that busy-waits
+  instead of halting would benefit more — the code is kept, but it is
+  not the win.
+- **Frame loop** — the per-tick cycle cap rose from 60,000 to 210,672
+  (3 emulated frames), because the old cap limited the game to ~8.5
+  emulated fps even when the CPU was fast enough for more. Slices stay
+  at 4,000 cycles and the 70 ms wall-clock budget still applies, so
+  input stays responsive. The fps counter now counts emulated frames,
+  not ticks with a completed frame.
+
+The emulator advances in small cycle slices (4000 cycles each) on a
+100 ms timer, with a ~70 ms wall-clock budget per tick (or a fixed
+20,000-cycle budget if the host clock is frozen). A frame is rendered as
+soon as a slice completes a VBlank. On the ESP32-S3 the interpreted Lua
+core runs several times slower than on this PC. The PC frame cost fell
+2.1× (12.6 → 6.1 ms), so expect roughly **5–10 fps effective** on the
+device, up from ~2–5 fps — still well short of full speed (59.7 fps).
+Turn-based games (2048, GB-Wordyl, Pokémon-style) are the realistic
+fit; fast action games will still feel sluggish. The status line on the
+play screen shows `fps  f<frames> t<ticks>` (fps is now the real emulated
+rate) so the actual device speed can be read off it: frames climbing =
+emulation advancing; ticks climbing with frames frozen = frames never
+completing; neither moving = the tick itself not firing.
+
+**The remaining ceiling.** The wall now is the interpreter itself: every
+emulated instruction costs a Lua function dispatch plus the handler, and
+the ESP32-S3 can only run on the order of a million simple Lua operations
+a second. Full speed needs ~4.2M emulated cycles/s plus a render and a
+PNG encode per frame — no amount of Lua-level optimisation reaches that
+on this hardware. Getting to 59.7 fps would need the emulator to run as
+native code, which stock XTOS does not allow for xtapps; that is the
+custom-firmware route (CrossPoint and friends), not this app.
 
 Optimisations in this build (measured on PC):
 - PNG encoder: 4-pixel chunk table + deferred-modulo Adler-32 — 8-bit
   encode 13.7 ms → 9.8 ms per frame (−28%).
 - 1-bit fallback encoder: ordered Bayer dithering instead of
   Floyd–Steinberg error diffusion — 11.0 ms → 5.2 ms per frame (−52%).
-- The tick loop already budgets 50 ms of emulation per 100 ms tick, so a
-  slow frame degrades gracefully to fewer frames rather than stalling input.
+- Cycle-sliced ticks (see bug 7 below): a slow frame degrades gracefully
+  to fewer frames rather than blocking input and redraws for seconds.
+- All timers (fps, battery check, autosave, side-key dedupe) count
+  ticks, not `ctx.clock:millis()` — see bug 8. Button minimum press
+  duration counts emulated cycles instead — see bug 11.
+- 10 Dec 2026 speed work (see the table above): HALT fast-forward,
+  render rewrite + dirty flag, 1-bit PNG default, 3-frames-per-tick cap,
+  inlined fetch and register access (kept; ~no effect on these ROMs).
 
 ## Real-ROM play-tests (on PC, Lua 5.5 via lupa)
 
@@ -143,6 +229,9 @@ the bundled `index.lua` UI mock. Licences and sources are in
 `tests/roms/README.md`. Sample frames are in `tests/roms/shots/`.
 
 Final run (8 Dec 2026, after all fixes below): **ALL PLAYTESTS PASSED**.
+Re-run 9 Dec 2026 after the cycle-slicing change (bugs 7–9): still all
+passed — the slicing path is covered by `test_gb.py` / `test_ui.py`, and
+`playtest_roms.py` (whole-frame path) is unchanged by it.
 
 | ROM | Result |
 | --- | --- |
@@ -187,6 +276,91 @@ path always worked).
    entirely. They are now listed and run in DMG mode; CGB-only games are
    rejected with a clear message.
 
+## Bugs found by the first real-device test (9 Dec 2026, all fixed)
+
+Landa installed the rebuilt package and reported all three games he tried
+stuck at their loading/title screens. The PC play-tests never saw this,
+because they drive the core directly (`set_button`, `run_frame`) and the
+mock clock always advances. On the device, three separate things conspired:
+
+7. **Whole-frame ticks blocked the device** — `on_tick` ran up to 3 whole
+   70224-cycle frames per tick, checking its 50 ms budget only *between*
+   frames. In interpreted Lua on the ESP32-S3 one frame can take hundreds
+   of ms, so a single tick blocked input processing and redraws for
+   seconds; the game advanced imperceptibly and looked frozen. Fixed by
+   slicing: `gb.run_cycles(4000)` per slice with a ~70 ms wall-clock
+   budget per tick (fixed 20,000-cycle budget if the host clock is
+   frozen), rendering as soon as a slice completes a VBlank. New core
+   API: `gb.frame_ready()` (read-clears). Regression tests: sliced run
+   reaches one/two frames with the right cycle counts in `test_gb.py`.
+8. **Tap-up-only Start/A presses never reached the game** — the play
+   screen only pressed buttons on pointer "down", but the host often
+   reports a tap as a bare tap-up with no gesture and no preceding
+   "down" (the same behaviour behind bug 3). Every game sat on its title
+   screen waiting for Start. A tap on a control zone now makes a
+   momentary (~2-tick) press; hold still works via down/move/up.
+   Regression test: `tap-up Start reaches the game` in `test_ui.py`.
+9. **Wall-clock timers silently died if `millis()` froze** — the side-key
+   250 ms dedupe, swipe release, fps, battery check and autosave all used
+   `ctx.clock:millis()`. If it doesn't advance on the device, each side
+   key worked exactly once, swipe presses never released, fps stayed 0
+   and autosaves never fired. All of them now count 100 ms ticks
+   instead. Regression test: frozen-clock repeat key presses in
+   `test_ui.py`. The play screen also now shows `f<frames> t<ticks>` in
+   the status line, so a stuck game can be diagnosed on-device.
+
+## Bugs found by the second real-device test (11 Dec 2026, all fixed)
+
+Landa reported the speed-up build's loading screens loading (sometimes
+faster) but the games not responding to button presses, and some games
+looking almost inverted — and noted the buttons may never have worked,
+the earlier builds being too slow to tell. He was right: three separate
+bugs, all present from the start, all invisible to the old tests.
+
+10. **JOYP selection bits swapped** — the core treated bit 5 low as
+    "directions selected" and bit 4 low as "buttons selected"; real
+    hardware is the opposite (P14/bit 4 = directions, P15/bit 5 =
+    buttons, so games write 0x20 for directions and 0x10 for buttons).
+    Every real game therefore saw scrambled controls: Start/A never
+    appeared in the group it was polling. The tests missed it because
+    the homebrew test ROM wrote the same swapped selection value as
+    the core, and the play-tests injected inputs straight into the
+    core and only checked that the screen kept changing (animations
+    plus scrambled inputs still change the screen). Also fixed: both
+    groups selected now reads as the AND of the two (it used to
+    overflow into the selection bits), neither selected reads all-high
+    (it used to read all-low), and the joypad interrupt fires on the
+    correct group, including when a held button's group is selected.
+11. **Presses shorter than one emulated frame** — a tap released after
+    ~2 ticks, but a tick advances only ~20,000 cycles with a frozen
+    host clock (a variable slice otherwise), so a tap could end well
+    inside one 70,224-cycle frame, before the game's once-per-frame
+    joypad poll ran. Every press now stays down for at least two
+    emulated frames of cycles, whatever path it arrived by (tap-up,
+    quick down+up, swipe, side key); a longer hold still releases on
+    lift. The button highlight now tracks the core state, including
+    that minimum-duration tail.
+12. **PNG shades inverted** — GB shade 0 is the lightest and 3 the
+    darkest, but the PNG encoder mapped shade 0 → black and 3 → white,
+    inverting every frame in both the 8-bit and 1-bit encoders. The
+    BGP/OBP palette registers themselves were always applied
+    correctly; only the final shade→gray mapping was backwards, which
+    is why palette fades/flashes still moved the right way, just
+    inverted. The test pattern checks had codified the inversion
+    (solid shade-3 row expected white).
+
+Regression coverage for all three is `tests/test_input.py` (now run by
+`build.sh`): JOYP unit checks with the real hardware selection values
+for all eight buttons, both/neither-selected, and the interrupt;
+palette checks (identity/inverted/fade BGP, OBP0/OBP1 sprites, 1-bit
+vs 8-bit light/dark agreement); and end-to-end UI tests driving real
+ROMs through host-style events at the real button coordinates — 2048
+title → tap Start → board → swipe/tap moves tiles (frozen host clock),
+Tuff title → quick A tap and side OK key → gameplay — plus
+minimum-duration and highlight checks for every input path. Before the
+fix that suite failed 49 checks, including both games not responding;
+after it, all pass.
+
 ## Verified (on PC, Lua 5.5 via lupa)
 
 - `tests/test_gb.py`: CPU unit checks (ADD/SUB/ADC/SBC flags, DAA, CB
@@ -200,23 +374,37 @@ path always worked).
   tick loop producing a valid PNG frame, on-screen A button, physical keys,
   menu save/load state, change ROM, Exit button/menu row calling
   `ctx:quit()`, battery save on leave, split-ROM loading, `.gbc` listing,
-  CGB-only rejection, `ctx.files` listing. All pass.
+  CGB-only rejection, `ctx.files` listing, tap-up-only Start press
+  reaching the game and releasing, frozen-clock side-key repeats, sliced
+  frame/tick counters in the status line. All pass.
 - `tests/playtest_roms.py`: real open-source ROMs, see above. All pass.
+- `tests/test_input.py`: JOYP/palette unit checks and end-to-end UI
+  input tests on 2048 + Tuff, see bugs 10–12 above. All pass.
+  Benchmark unchanged within noise (core+render+1-bit PNG ≈ 6.3 ms
+  per displayed frame vs 6.10 ms before; the fixes are O(1) per
+  press/read).
 - Package: manifest validates against the Licorice loader rules; container
   header is XTAP v1, feature mask 0x2; a fixed-DEK decrypt round-trip
   through the same HMAC/AES-CTR/XTCO path the firmware uses returns
   `index.lua` byte-identical to the source.
 - `python3 /tmp/licorice-apps/tools/lualint55.py gameboy/index.lua`: no problems.
 
-## Not yet tested on real hardware
+## Real-hardware status (first device test 9 Dec 2026)
 
-- Installing and launching on the X4 Pro; the PNG-decode path on the device
-  (the firmware notes say PNG decode closed the app in all three tries with
-  larger PNGs — this app's 160×144 PNG is much smaller, but it has not been
-  decoded by a real reader yet; the 1-bit fallback exists if it fails);
-  how the 4 gray shades actually look on the e-ink panel; real-world frame
-  rate; the hidden-menu unlock and install flow on the current firmware
-  build (the packer's device key comes from XTOS build 26102301 — a future
+- Install, launch and ROM listing work on the X4 Pro; three of Landa's
+  own ROMs loaded but sat stuck at their loading/title screens (bugs
+  7–9 above — whole-frame ticks, tap-up-only input, frozen-clock timers).
+  Those are fixed in this build, which has **not yet been re-tested on
+  the device**: please check the status line (`fps  f<frames> t<ticks>`)
+  and report which ROMs, what the screen shows, and whether the counters
+  move.
+- Still untested on the device: the PNG-decode path (the firmware notes
+  say PNG decode closed the app in all three tries with larger PNGs —
+  this app's 160×144 PNG is much smaller, but it has not been decoded by
+  a real reader yet; the 1-bit fallback exists if it fails); how the
+  4 gray shades actually look on the e-ink panel; real-world frame rate;
+  the hidden-menu unlock and install flow on the current firmware build
+  (the packer's device key comes from XTOS build 26102301 — a future
   firmware build may rotate it, in which case the installer would report
   "Install failed" and the package would need repacking with the new key).
 - Known approximation: the PPU renders once per VBlank from the state at that
@@ -227,7 +415,8 @@ path always worked).
 
 ## Rebuild
 
-`sh build.sh` — bundles, lints, runs all three test suites, packs
+`sh build.sh` — bundles, lints, runs the test suites (test_gb,
+test_ui, test_input), packs
 `gameboy.xtapp`, and verifies the package. Needs the licorice-apps repo at
 `/tmp/licorice-apps`, the verifier at `tools/verify_xtapp.py`, and a Python
 with lupa, cryptography and pillow (`/tmp/luatest-venv` on this machine).

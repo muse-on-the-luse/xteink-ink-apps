@@ -6,11 +6,18 @@
 -- draw command (the host caps a redraw at ~1024 commands).
 --
 -- CRC32 is computed with 16-bit halves so no value exceeds 2^31.
--- Shades: 0 -> 0, 1 -> 85, 2 -> 170, 3 -> 255.
+-- Shades: the framebuffer holds GB shades, 0 = lightest .. 3 = darkest
+-- (after BGP/OBP mapping), while PNG gray is brightness, 0 = black ..
+-- 255 = white. So shade 0 -> 255, 1 -> 170, 2 -> 85, 3 -> 0. This was
+-- originally the other way round, which inverted every frame in both
+-- the 8-bit and the 1-bit encoder (dark text on light ground came out
+-- as light text on dark). The 1-bit encoder thresholds the same GRAY
+-- table, and PNG 1-bit grayscale is 0 = black, 1 = white, so fixing
+-- the table fixes both polarities at once.
 
 local PNG = {}
 
-local GRAY = { 0, 85, 170, 255 }
+local GRAY = { 255, 170, 85, 0 }
 
 -- CRC32 table, stored as hi/lo 16-bit halves (polynomial 0xEDB88320).
 local CRC_HI, CRC_LO = {}, {}

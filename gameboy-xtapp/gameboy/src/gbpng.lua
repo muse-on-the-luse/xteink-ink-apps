@@ -145,6 +145,30 @@ end
 -- arithmetic on neighbours) and renders the four shades as stable
 -- patterns, which suits an e-ink panel.
 local BAYER = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 }
+-- 4-pixel chunk table for the 1-bit encoder: NIBBLE[yphase][idx] is the
+-- 4 output bits for pixels with shades packed idx = v0*64+v1*16+v2*4+v3
+-- (same packing as CHUNK4). Chunks start at x = 1, 5, 9, ... so the
+-- Bayer x-phase within a chunk is always 0,1,2,3 and only the y-phase
+-- (y & 3) varies -- 4 tables of 256 nibbles replace 4 threshold tests
+-- and 8 table lookups per 4 pixels. Two nibbles make one packed byte.
+local NIBBLE = {}
+do
+  for yphase = 0, 3 do
+    local by = yphase * 4
+    local tab = {}
+    for v = 0, 255 do
+      local bits = 0
+      for k = 0, 3 do
+        local shade = (v >> (6 - k * 2)) & 3
+        local gray = GRAY[shade + 1]
+        local t = (BAYER[by + k + 1] + 1) * 16 - 8
+        if gray >= t then bits = bits | (0x8 >> k) end
+      end
+      tab[v + 1] = bits
+    end
+    NIBBLE[yphase + 1] = tab
+  end
+end
 function PNG.encode1bit(fb, w, h)
   w = w or 160
   h = h or 144
@@ -152,16 +176,26 @@ function PNG.encode1bit(fb, w, h)
   for y = 0, h - 1 do
     local base = y * w
     local by = (y & 3) * 4
-    -- Pack bits MSB first, 8 pixels at a time.
+    local nib = NIBBLE[(y & 3) + 1]
+    -- Pack bits MSB first, 8 pixels at a time (two 4-pixel chunks).
+    -- w is a multiple of 8 for 160x144; the tail loop covers other
+    -- widths pixel by pixel.
     local row = { string.char(0) }
     local x = 1
+    while x + 7 <= w do
+      local i1 = (fb[base + x] or 0) * 64 + (fb[base + x + 1] or 0) * 16 +
+        (fb[base + x + 2] or 0) * 4 + (fb[base + x + 3] or 0)
+      local i2 = (fb[base + x + 4] or 0) * 64 + (fb[base + x + 5] or 0) * 16 +
+        (fb[base + x + 6] or 0) * 4 + (fb[base + x + 7] or 0)
+      row[#row + 1] = string.char(nib[i1 + 1] * 16 + nib[i2 + 1])
+      x = x + 8
+    end
     while x <= w do
       local b = 0
       for k = 0, 7 do
         local px = x + k
         if px <= w then
           local v = GRAY[(fb[base + px] or 0) + 1]
-          -- Bayer threshold, scaled to 0..255 (step 16).
           local t = (BAYER[by + ((px - 1) & 3) + 1] + 1) * 16 - 8
           if v >= t then b = b | (0x80 >> k) end
         end

@@ -109,6 +109,7 @@ function GB.new(loader, header)
 
   -- PPU state
   local ly, line_cyc, stat_mode = 0, 0, 2
+  local stat_lyc_flag = false
   local frame_count = 0
   local cycles_total = 0
 
@@ -232,13 +233,16 @@ function GB.new(loader, header)
     if a < 0xFF00 then return 0xFF end
     if a < 0xFF80 then
       local r = a - 0xFF00
+      -- LY/STAT first: busy-wait games poll these in a tight loop
+      -- (LDH A,($44) / CP / JR NZ), so they are the hottest IO reads.
+      if r == 0x44 then return ly end
+      if r == 0x41 then return io[0x41] or 0 end
       if r == 0x00 then return read_joypad() end
       if r == 0x04 then return (div16 >> 8) & 0xFF end
       if r == 0x05 then return tima end
       if r == 0x06 then return tma end
       if r == 0x07 then return tac end
       if r == 0x0F then return IF | 0xE0 end
-      if r == 0x44 then return ly end
       if r >= 0x10 and r <= 0x26 then return 0xFF end -- APU: no sound
       return io[r] or 0
     end
@@ -249,6 +253,15 @@ function GB.new(loader, header)
   local function do_dma(src)
     src = src & 0xFF
     local base = src * 0x100
+    -- Fast path: DMA source is almost always WRAM ($C000-$DFFF, the
+    -- standard OAM DMA routine copies from a WRAM shadow). Copying
+    -- table-to-table avoids 160 rd() calls per DMA, once per frame
+    -- in most games.
+    if base >= 0xC000 and base < 0xE000 then
+      local off = base - 0xC000
+      for i = 0, 159 do oam[i] = wram[off + i] or 0 end
+      return
+    end
     for i = 0, 159 do oam[i] = rd(base + i) end
   end
 
@@ -348,6 +361,14 @@ function GB.new(loader, header)
       if r == 0x06 then tma = v; return end
       if r == 0x07 then tac = v & 0x07; return end
       if r == 0x0F then IF = v & 0x1F; return end
+      if r == 0x41 then
+        -- STAT mode/LYC bits are read-only; only the interrupt-enable
+        -- bits (3-6) are writable. Preserving bits 0-2 here lets
+        -- advance() skip rewriting io[0x41] on instructions that cross
+        -- no PPU boundary (the busy-wait hot path).
+        io[0x41] = (v & 0x78) | ((io[0x41] or 0) & 0x07)
+        return
+      end
       if r == 0x46 then do_dma(v); display_dirty = true; return end
       if r >= 0x10 and r <= 0x26 then return end -- APU: ignore
       -- Display registers: the picture changes, so the next render
@@ -768,8 +789,45 @@ function GB.new(loader, header)
   OPS[0x1A] = function() A = rd(D * 256 + E); return 8 end -- LD A,(DE)
   OPS[0x2A] = function() local a = H * 256 + L; A = rd(a); local v = (a + 1) & 0xFFFF; H, L = v >> 8, v & 0xFF; return 8 end -- LD A,(HL+)
   OPS[0x3A] = function() local a = H * 256 + L; A = rd(a); local v = (a - 1) & 0xFFFF; H, L = v >> 8, v & 0xFF; return 8 end -- LD A,(HL-)
-  OPS[0xE0] = function() wr(0xFF00 + imm8(), A); return 12 end -- LDH (n),A
-  OPS[0xF0] = function() A = rd(0xFF00 + imm8()); return 12 end -- LDH A,(n)
+  -- LDH fast paths: busy-wait games poll LY/STAT through LDH in a
+  -- tight loop, and every game writes SCX/SCY/BGP/LCDC/DMA through it
+  -- once a frame. Handling the common registers inline avoids the
+  -- imm8() + rd()/wr() call chain; anything else falls through to
+  -- rd()/wr() exactly as before. (Keep in sync with rd()/wr().)
+  OPS[0xF0] = function() -- LDH A,(n)
+    local n = pref_b1; PC = PC + 1
+    if n == 0x44 then A = ly
+    elseif n == 0x41 then A = io[0x41] or 0
+    elseif n == 0x00 then A = read_joypad()
+    elseif n == 0x0F then A = IF | 0xE0
+    elseif n >= 0x10 and n <= 0x26 then A = 0xFF -- APU: no sound
+    elseif n == 0x04 then A = (div16 >> 8) & 0xFF
+    elseif n == 0x05 then A = tima
+    elseif n == 0x06 then A = tma
+    elseif n == 0x07 then A = tac
+    else A = rd(0xFF00 + n) end
+    return 12
+  end
+  OPS[0xE0] = function() -- LDH (n),A
+    local n = pref_b1; PC = PC + 1
+    if n >= 0x10 and n <= 0x26 then -- APU: ignore
+    elseif n == 0x42 or n == 0x43 or n == 0x47 or n == 0x48 or n == 0x49
+      or n == 0x4A or n == 0x4B or n == 0x40 then
+      io[n] = A; display_dirty = true
+    elseif n == 0x41 then io[0x41] = (A & 0x78) | ((io[0x41] or 0) & 0x07)
+    elseif n == 0x46 then do_dma(A); display_dirty = true
+    elseif n == 0x00 then
+      local before = joy_lines(joy_sel)
+      joy_sel = A & 0x30
+      if (before & ~joy_lines(joy_sel)) ~= 0 then IF = IF | 0x10 end
+    elseif n == 0x04 then div16 = 0; div_acc = 0
+    elseif n == 0x05 then tima = A
+    elseif n == 0x06 then tma = A
+    elseif n == 0x07 then tac = A & 0x07
+    elseif n == 0x0F then IF = A & 0x1F
+    else wr(0xFF00 + n, A) end
+    return 12
+  end
   OPS[0xE2] = function() wr(0xFF00 + C, A); return 8 end -- LD (C),A
   OPS[0xF2] = function() A = rd(0xFF00 + C); return 8 end -- LD A,(C)
   OPS[0xEA] = function() wr(imm16(), A); return 16 end -- LD (nn),A
@@ -800,20 +858,62 @@ function GB.new(loader, header)
   OPS[0xE6] = function() A = logic(0, A, imm8()); return 8 end
   OPS[0xEE] = function() A = logic(1, A, imm8()); return 8 end
   OPS[0xF6] = function() A = logic(2, A, imm8()); return 8 end
-  OPS[0xFE] = function() cp8(A, imm8()); return 8 end
-
-  -- Jumps, calls, returns, restarts
-  local function jr(cond)
-    local n = imm8()
-    if n >= 0x80 then n = n - 0x100 end
-    if cond then PC = (PC + n) & 0xFFFF; return 12 end
+  OPS[0xFE] = function() -- CP n (inlined: LY-poll loops are LDH/CP/JR)
+    local b = pref_b1; PC = PC + 1
+    local r = A - b
+    local f = 0x40
+    if r < 0 then f = f + 0x10 end
+    if (A & 0x0F) - (b & 0x0F) < 0 then f = f + 0x20 end
+    if (r & 0xFF) == 0 then f = f + 0x80 end
+    F = f
     return 8
   end
-  OPS[0x18] = function() return jr(true) end
-  OPS[0x20] = function() return jr((F & 0x80) == 0) end -- JR NZ
-  OPS[0x28] = function() return jr((F & 0x80) ~= 0) end -- JR Z
-  OPS[0x30] = function() return jr((F & 0x10) == 0) end -- JR NC
-  OPS[0x38] = function() return jr((F & 0x10) ~= 0) end -- JR C
+
+  -- Jumps, calls, returns, restarts
+  -- JR inlined (no jr()/imm8() calls): the conditional JR is the
+  -- third instruction of every LY/STAT poll loop.
+  OPS[0x18] = function()
+    local n = pref_b1; PC = PC + 1
+    if n >= 0x80 then n = n - 0x100 end
+    PC = (PC + n) & 0xFFFF
+    return 12
+  end
+  OPS[0x20] = function() -- JR NZ
+    local n = pref_b1; PC = PC + 1
+    if (F & 0x80) == 0 then
+      if n >= 0x80 then n = n - 0x100 end
+      PC = (PC + n) & 0xFFFF
+      return 12
+    end
+    return 8
+  end
+  OPS[0x28] = function() -- JR Z
+    local n = pref_b1; PC = PC + 1
+    if (F & 0x80) ~= 0 then
+      if n >= 0x80 then n = n - 0x100 end
+      PC = (PC + n) & 0xFFFF
+      return 12
+    end
+    return 8
+  end
+  OPS[0x30] = function() -- JR NC
+    local n = pref_b1; PC = PC + 1
+    if (F & 0x10) == 0 then
+      if n >= 0x80 then n = n - 0x100 end
+      PC = (PC + n) & 0xFFFF
+      return 12
+    end
+    return 8
+  end
+  OPS[0x38] = function() -- JR C
+    local n = pref_b1; PC = PC + 1
+    if (F & 0x10) ~= 0 then
+      if n >= 0x80 then n = n - 0x100 end
+      PC = (PC + n) & 0xFFFF
+      return 12
+    end
+    return 8
+  end
   local function jp(cond)
     local a = imm16()
     if cond then PC = a; return 16 end
@@ -949,29 +1049,86 @@ function GB.new(loader, header)
       ei_delay = ei_delay - 1
       if ei_delay == 0 then IME = true end
     end
-    cyc = cyc + service_interrupts()
+    -- Inline the common no-interrupt check: service_interrupts() is a
+    -- function call per instruction, and busy-wait games execute
+    -- ~2,000 instructions per frame polling LY/STAT.
+    if (IE & IF & 0x1F) ~= 0 then cyc = cyc + service_interrupts() end
     return cyc
   end
 
   ------------------------------------------------------------------ timer + PPU timing
   local frame_ready = false
-  local stat_lyc_flag = false
 
-  local function ppu_advance(cyc)
+  -- Advance timer + PPU by cyc cycles. Called after every instruction,
+  -- so the common case -- no DIV/TIMA tick, no PPU line or mode
+  -- boundary crossed -- must be a handful of comparisons, not two
+  -- function calls plus an io[0x41] rewrite. Busy-wait games (polling
+  -- LY/STAT instead of HALTing, the early-1990s style) execute ~2,000
+  -- instructions per frame, and this overhead was a large share of
+  -- their core cost; HALT games barely notice. Behaviour is identical
+  -- to the old timer_advance/ppu_advance pair: every boundary is still
+  -- processed at the same cycle, STAT reads still show the current
+  -- mode/LYC bits (wr() preserves them on STAT writes), and LY still
+  -- advances line by line.
+  local function advance(cyc)
+    cycles_total = cycles_total + cyc
+    -- Timer
+    div_acc = div_acc + cyc
+    if div_acc >= 256 then
+      while div_acc >= 256 do
+        div_acc = div_acc - 256
+        div16 = (div16 + 1) & 0xFFFF
+      end
+    end
+    if (tac & 0x04) ~= 0 then
+      local th = 1024
+      if (tac & 0x03) == 1 then th = 16
+      elseif (tac & 0x03) == 2 then th = 64
+      elseif (tac & 0x03) == 3 then th = 256 end
+      tima_acc = tima_acc + cyc
+      while tima_acc >= th do
+        tima_acc = tima_acc - th
+        tima = tima + 1
+        if tima > 0xFF then
+          tima = tma
+          IF = IF | 0x04
+        end
+      end
+    end
+    -- PPU
     local lcdc = io[0x40] or 0
     if (lcdc & 0x80) == 0 then
-      if ly ~= 0 then ly = 0; line_cyc = 0 end
-      -- Real hardware: with the LCD off, LY reads 0 and STAT reads mode 0
-      -- (HBlank). Games poll STAT for mode 0 before touching VRAM; a stale
-      -- mode (e.g. VBlank left over from before the LCD went off) deadlocks
-      -- them in that poll loop forever. 2048-gb did exactly this.
-      if stat_mode ~= 0 then stat_mode = 0 end
-      stat_lyc_flag = false
-      local st = io[0x41] or 0
-      io[0x41] = (st & 0x78) | 0
+      if ly ~= 0 or stat_mode ~= 0 or stat_lyc_flag or line_cyc ~= 0 then
+        ly = 0; line_cyc = 0
+        -- Real hardware: with the LCD off, LY reads 0 and STAT reads
+        -- mode 0 (HBlank). Games poll STAT for mode 0 before touching
+        -- VRAM; a stale mode (e.g. VBlank left over from before the
+        -- LCD went off) deadlocks them in that poll loop forever.
+        -- 2048-gb did exactly this.
+        stat_mode = 0
+        stat_lyc_flag = false
+        io[0x41] = (io[0x41] or 0) & 0x78
+      end
       return
     end
     line_cyc = line_cyc + cyc
+    if line_cyc < 456 then
+      -- No line boundary: only a mode boundary (dots 80/252) can
+      -- change anything observable.
+      if ly < 144 then
+        local m = 2
+        if line_cyc >= 252 then m = 0 elseif line_cyc >= 80 then m = 3 end
+        if m ~= stat_mode then
+          stat_mode = m
+          local st = io[0x41] or 0
+          if (m == 0 and (st & 0x08) ~= 0) or (m == 2 and (st & 0x20) ~= 0) then
+            IF = IF | 0x02
+          end
+          io[0x41] = (st & 0x78) | (stat_lyc_flag and 0x04 or 0) | stat_mode
+        end
+      end
+      return
+    end
     while line_cyc >= 456 do
       line_cyc = line_cyc - 456
       ly = ly + 1
@@ -1006,35 +1163,6 @@ function GB.new(loader, header)
     end
     local st = io[0x41] or 0
     io[0x41] = (st & 0x78) | (stat_lyc_flag and 0x04 or 0) | stat_mode
-  end
-
-  local function timer_advance(cyc)
-    div_acc = div_acc + cyc
-    while div_acc >= 256 do
-      div_acc = div_acc - 256
-      div16 = (div16 + 1) & 0xFFFF
-    end
-    if (tac & 0x04) ~= 0 then
-      local th = 1024
-      if (tac & 0x03) == 1 then th = 16
-      elseif (tac & 0x03) == 2 then th = 64
-      elseif (tac & 0x03) == 3 then th = 256 end
-      tima_acc = tima_acc + cyc
-      while tima_acc >= th do
-        tima_acc = tima_acc - th
-        tima = tima + 1
-        if tima > 0xFF then
-          tima = tma
-          IF = IF | 0x04
-        end
-      end
-    end
-  end
-
-  local function advance(cyc)
-    cycles_total = cycles_total + cyc
-    timer_advance(cyc)
-    ppu_advance(cyc)
   end
 
   local function run_cycles(n)

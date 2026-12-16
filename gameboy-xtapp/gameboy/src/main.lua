@@ -24,12 +24,30 @@
 -- exception: their minimum duration is measured in emulated cycles
 -- (see MIN_PRESS_CYCLES), because what matters is that the game, which
 -- polls the joypad about once per emulated frame, actually sees them.
+--
+-- Frame skipping (on by default, menu: Frame skip): render + PNG encode
+-- is most of the per-frame cost, so only every (skip+1)th emulated frame
+-- is rendered and displayed; the core still runs every frame, so game
+-- state, timing and input polling are unaffected -- render() reads the
+-- current VRAM/OAM/registers, so a displayed frame is exact, and the
+-- dirty flag simply stays set across skipped frames. "Auto" (default)
+-- adjusts the skip once a second, but with a displayed-rate floor: the
+-- first Auto chased real-time emulated fps (45-58 band) and maxed the
+-- skip on slow games, collapsing the displayed rate to ~1 fps (Super
+-- Mario Land read 7/1 fps at skip 3) -- the game ran faster but the
+-- picture updated so rarely it felt even slower. Auto now caps the
+-- skip by emulated-rate band (skip <= 1 below 20 emulated fps, <= 2
+-- below 35) and only raises it when the projected displayed rate
+-- stays at least ~5 fps. Fixed Off/1/2/3 remain in the menu.
 
 local GB = require("gbcore")
 local PNG = require("gbpng")
 
 local TICK_MS = 100
-local FULL_EVERY = 30        -- full e-ink refresh every N frames (ghosting)
+local FULL_EVERY = 30        -- full e-ink refresh every N *displayed* frames
+-- (ghosting). Counting emulated frames was a frame-skip regression:
+-- at skip 3 a full refresh fired every ~8 displayed frames, and a
+-- full refresh is the most expensive thing the host does.
 local MAX_SINGLE_ROM = 262144 -- 256 KB; larger ROMs need the split converter
 
 local g = nil
@@ -51,6 +69,19 @@ local img_mode = "gray1"     -- "gray1" or "gray8" (1-bit is the default:
 local frames = 0
 local fps = 0
 local fps_count = 0
+-- Frame skipping: skip_mode is "auto" (default) or a fixed 0..3,
+-- persisted in ctx.state (S.skip_mode). auto_skip is Auto's current
+-- value; since_display counts emulated frames skipped since the last
+-- displayed one. disp_frames/fps_disp are the displayed-frame totals
+-- behind the "emu/displayed fps" status readout.
+local SKIP_MAX = 3
+local skip_mode = "auto"
+local auto_skip = 1
+local since_display = 0
+local disp_frames = 0
+local since_full = 0         -- displayed frames since last full refresh
+local fps_disp = 0
+local fps_disp_count = 0
 local batt_pct = nil
 local touch_zone = nil
 -- Tick-based bookkeeping (NOT wall-clock): ctx.clock:millis() is not
@@ -97,9 +128,12 @@ local ZONES = {
   { x = 160, y = 740, w = 100, h = 44, btn = "start", label = "Start" },
   { x = 300, y = 740, w = 140, h = 44, btn = "menu", label = "Menu" },
 }
-local MENU = { x = 40, y = 180, w = 400, h = 526 }
-local MENU_ROWS = { "Resume", "Save state", "Load state", "Save battery", "Reset game", "Change ROM", "Exit app", "Display" }
-local MENU_Y0, MENU_RH = 240, 54
+-- Menu box sized for 9 rows (Frame skip joined Display at the bottom):
+-- rows at MENU_Y0=180, 54 px apart, last row ends at 660, message line
+-- below it, box bottom at 740.
+local MENU = { x = 40, y = 120, w = 400, h = 620 }
+local MENU_ROWS = { "Resume", "Save state", "Load state", "Save battery", "Reset game", "Change ROM", "Exit app", "Display", "Frame skip" }
+local MENU_Y0, MENU_RH = 180, 54
 
 ------------------------------------------------------------------ small helpers
 
@@ -221,6 +255,9 @@ local function load_rom(name, src)
   local sav = ctx.storage:read(base .. ".sav")
   if sav then pcall(function() gb.load_battery(sav) end) end
   frames = 0
+  disp_frames = 0
+  since_full = 0
+  since_display = 0
   -- No button state may leak into the new game: press timestamps are in
   -- the old core's cycle count, which the new core restarts from zero.
   press_since = {}
@@ -381,30 +418,60 @@ end
 -- instead, and an absolute cap stops a pathological tick either way.
 local SLICE_CYCLES = 4000
 local TIME_BUDGET_MS = 70
--- Three emulated frames per 100 ms tick (3 * 70224 = 210672 cycles):
--- the old 60000-cycle cap limited the game to ~8.5 emulated fps even
--- when the CPU was fast enough for more, because a tick could never
--- finish a whole frame. The 70 ms wall-clock budget still stops a tick
--- that runs long, slices stay at 4000 cycles so input stays
--- responsive, and the display is still refreshed at most once a tick.
-local CYCLE_CAP = 210672
-local FROZEN_BUDGET = 20000
--- Returns the number of emulated frames completed this tick and
--- whether any of them actually redrew the framebuffer (render()
+-- Six emulated frames per 100 ms tick (6 * 70224 = 421344 cycles):
+-- real-time is 5.97 frames per tick, so the cap must allow at least
+-- that or full speed is unreachable however fast the core runs (the
+-- old 3-frame cap limited emulation to 30 fps). The 70 ms wall-clock
+-- budget still stops a tick that runs long, slices stay at 4000 cycles
+-- so input stays responsive, and with frame skipping most of those
+-- frames cost core time only -- no render, no PNG encode.
+local CYCLE_CAP = 421344
+-- Frozen-clock budget: one whole frame per tick. The old 20,000-cycle
+-- budget capped emulation at ~2.85 fps whenever millis() didn't
+-- advance, and frame skipping cannot help there -- it saves render/
+-- encode time, not cycles. One frame of core time per 100 ms tick is
+-- the real-time pace divided by six; even a busy-waiting game (no
+-- HALT fast-forward) spends well under the tick on core alone, and
+-- input is still processed between ticks.
+local FROZEN_BUDGET = 70224
+
+local function effective_skip()
+  if skip_mode == "auto" then return auto_skip end
+  return skip_mode
+end
+
+-- Returns the number of emulated frames completed this tick, whether
+-- any displayed frame actually redrew the framebuffer (render()
 -- returns false for a static picture, in which case there is nothing
--- new to encode). The frame counters count emulated frames now, not
--- ticks with a completed frame, so fps is the real emulated rate.
+-- new to encode), and how many frames were displayed (not skipped).
+-- The frame counters count emulated frames, not ticks with a completed
+-- frame, so fps is the real emulated rate. Skipped frames are not
+-- rendered at all: render() reads current VRAM/OAM/registers, so the
+-- next displayed frame is exact, and the core's dirty flag stays set
+-- across skipped frames until a displayed frame consumes it.
 local function run_budgeted()
   local t0 = millis()
   local ran = 0
   local f0 = gb.frame_count()
   local rendered = false
+  local ndisp = 0
   while ran < CYCLE_CAP do
     local ok, done = pcall(gb.run_cycles, SLICE_CYCLES)
-    if not ok then emu_error(tostring(done)); return 0, false end
+    if not ok then emu_error(tostring(done)); return 0, false, 0 end
     ran = ran + (done or 0)
     if gb.frame_ready() then
-      if gb.render() then rendered = true end
+      if since_display >= effective_skip() then
+        since_display = 0
+        ndisp = ndisp + 1
+        -- Render deferred to the end of the tick (below): if several
+        -- displayed frames complete in one tick, only the last picture
+        -- is ever shown, so rendering the intermediates is pure waste
+        -- (render is a large share of a displayed frame's cost). The
+        -- dirty flag stays set until that one render consumes it.
+        rendered = true
+      else
+        since_display = since_display + 1
+      end
     end
     local now = millis()
     if now > t0 then
@@ -413,7 +480,8 @@ local function run_budgeted()
       break -- millis() frozen: fixed cycle budget, no wall clock
     end
   end
-  return gb.frame_count() - f0, rendered
+  if rendered then rendered = gb.render() end
+  return gb.frame_count() - f0, rendered, ndisp
 end
 
 -- Button press bookkeeping (see MIN_PRESS_CYCLES). button_down stamps
@@ -446,39 +514,87 @@ local function button_up(btn)
 end
 
 local function process_pending_releases()
-  if not gb then return end
+  if not gb then return false end
   local now = gb.cycles()
+  local changed = false
   for btn, at in pairs(pending_release) do
     if now >= at then
       pending_release[btn] = nil
       press_since[btn] = nil
       gb.set_button(btn, false)
+      changed = true
     end
   end
+  return changed
 end
 
 function on_tick()
   tick_count = tick_count + 1
   if screen ~= "play" or not gb or menu_open then return end
-  local nframes, rendered = run_budgeted()
-  process_pending_releases()
+  local nframes, rendered, ndisp = run_budgeted()
+  local highlight_changed = process_pending_releases()
+  local invalidated = false
   if nframes > 0 then
     frames = frames + nframes
     fps_count = fps_count + nframes
-    -- Encode when the picture changed, or when there is no image yet.
-    -- A frame can complete before the game has drawn anything (2048's
-    -- first VBlank fires before its first VRAM writes land), and the
-    -- screen must still show something; the framebuffer is already the
-    -- right picture in that case (blank until the first render, current
-    -- afterwards), so encoding it is correct and cheap.
-    if rendered or img == nil then encode_frame() end
-    invalidate(frames % FULL_EVERY == 0)
+    disp_frames = disp_frames + ndisp
+    fps_disp_count = fps_disp_count + ndisp
+    since_full = since_full + ndisp
+    -- Encode when a displayed frame changed the picture, or when there
+    -- is no image yet. A frame can complete before the game has drawn
+    -- anything (2048's first VBlank fires before its first VRAM writes
+    -- land), and the screen must still show something; the framebuffer
+    -- is already the right picture in that case (blank until the first
+    -- render, current afterwards), so encoding it is correct and cheap.
+    -- Skipped frames never encode. Invalidate only when something
+    -- visible changed -- a new picture, a highlight release, or the
+    -- once-a-second status update below. Invalidating every tick
+    -- spent the e-ink panel's scarce refreshes redrawing the same
+    -- picture and status line up to 10x a second, competing with
+    -- the displayed frames themselves. Button presses invalidate
+    -- immediately in on_input, so highlight feedback stays prompt.
+    local encoded = false
+    if rendered or img == nil then encode_frame(); encoded = true end
+    if encoded or highlight_changed then
+      local full = since_full >= FULL_EVERY
+      if full then since_full = 0 end
+      invalidate(full); invalidated = true
+    end
+  elseif highlight_changed then
+    invalidate(); invalidated = true
   end
   -- fps/battery/autosave on tick counts (10 ticks = ~1 s at 100 ms),
   -- not on millis(): see the note at the top of the file.
   if tick_count % 10 == 0 then
     fps = fps_count
     fps_count = 0
+    fps_disp = fps_disp_count
+    fps_disp_count = 0
+    -- Auto frame skip, retuned after Super Mario Land read 7/1 fps
+    -- (emulated/displayed) at skip 3: chasing real-time emulated fps
+    -- is counterproductive when emulation is nowhere near target --
+    -- it sacrifices displayed frames for emulated gains that never
+    -- arrive, and a 1 fps picture feels slower however fast the game
+    -- logic runs. So: cap the skip by emulated-rate band (<=1 below
+    -- 20 fps, <=2 below 35), drop straight to the cap when the game
+    -- slows (fast settle, no 1-per-second crawl), and only raise the
+    -- skip when the projected displayed rate stays >= ~5 fps.
+    -- Tick-counted fps is valid even if millis() is frozen, because
+    -- the host calls on_tick on its own 100 ms timer either way.
+    if skip_mode == "auto" then
+      local cap = SKIP_MAX
+      if fps < 20 then cap = 1
+      elseif fps < 35 then cap = 2 end
+      if auto_skip > cap then
+        auto_skip = cap
+      elseif fps < 45 and auto_skip < cap
+        and fps_disp * (auto_skip + 1) >= 5 * (auto_skip + 2) then
+        auto_skip = auto_skip + 1
+      elseif fps > 58 and auto_skip > 0 then
+        auto_skip = auto_skip - 1
+      end
+    end
+    if not invalidated then invalidate() end -- status fps pair, 1/s
   end
   if tick_count % 300 == 0 then
     local ok, b = pcall(function() return ctx.device:battery() end)
@@ -513,12 +629,14 @@ end
 
 local function draw_play()
   if img then g:image(img, 0, 28, { w = 480, h = 432 }) end
-  -- Diagnostics on the play screen: frames completed, fps, and tick
-  -- count. If the game looks stuck, these say whether the emulator is
-  -- advancing (f climbing), the tick is firing at all (t climbing), or
-  -- the frame just never completes (f frozen while t climbs).
-  local status = (rom_title or "Game Boy") .. "  " .. fps .. " fps  f" ..
-    frames .. " t" .. tick_count
+  -- Diagnostics on the play screen: emulated/displayed fps, frames
+  -- completed, and tick count. If the game looks stuck, these say
+  -- whether the emulator is advancing (f climbing), the tick is firing
+  -- at all (t climbing), or the frame just never completes (f frozen
+  -- while t climbs). The fps pair shows frame skipping at work:
+  -- "24/8 fps" = 24 emulated frames a second, 8 of them displayed.
+  local status = (rom_title or "Game Boy") .. "  " .. fps .. "/" ..
+    fps_disp .. " fps  f" .. frames .. " t" .. tick_count
   if batt_pct then status = status .. "  batt " .. batt_pct .. "%" end
   if img_mode == "gray1" then status = status .. "  [1-bit]" end
   if err then status = status .. "  " .. err end
@@ -597,13 +715,22 @@ local function draw_menu()
   g:rect(MENU.x, MENU.y, MENU.w, MENU.h)
   g:rect(MENU.x + 2, MENU.y + 2, MENU.w - 4, MENU.h - 4)
   ctext(240, MENU.y + 18, rom_title or "Game Boy")
-  ctext(240, MENU.y + 46, "frame " .. frames .. "  " .. fps .. " fps  tick " .. tick_count)
+  ctext(240, MENU.y + 46, "frame " .. frames .. "  " .. fps .. "/" ..
+    fps_disp .. " fps  tick " .. tick_count)
   for i, label in ipairs(MENU_ROWS) do
     local y = MENU_Y0 + (i - 1) * MENU_RH
     local text = label
     if i == 8 then
       text = img_mode == "gray1" and "Display: 1-bit (fast)"
         or "Display: 8-bit (smooth)"
+    elseif i == 9 then
+      if skip_mode == "auto" then
+        text = "Frame skip: Auto (now " .. auto_skip .. ")"
+      elseif skip_mode == 0 then
+        text = "Frame skip: Off"
+      else
+        text = "Frame skip: " .. skip_mode
+      end
     end
     g:rect(MENU.x + 16, y, MENU.w - 32, 48)
     ctext(240, y + 12, text)
@@ -738,6 +865,20 @@ local function handle_menu_tap(x, y)
     img_mode = img_mode == "gray1" and "gray8" or "gray1"
     msg = img_mode == "gray1" and "Display: 1-bit (fast)"
       or "Display: 8-bit (smooth)"
+  elseif idx == 9 then
+    -- Frame skip cycle: Auto -> Off -> 1 -> 2 -> 3 -> Auto. Stays in
+    -- the menu like Display; persisted in ctx.state so the choice
+    -- survives leaving the app. since_display resets so the new
+    -- cadence starts with a displayed frame, not a long skip.
+    if skip_mode == "auto" then skip_mode = 0
+    elseif skip_mode >= SKIP_MAX then skip_mode = "auto"
+    else skip_mode = skip_mode + 1 end
+    since_display = 0
+    S.skip_mode = skip_mode
+    pcall(ctx.save_state)
+    if skip_mode == "auto" then msg = "Frame skip: Auto"
+    elseif skip_mode == 0 then msg = "Frame skip: Off"
+    else msg = "Frame skip: " .. skip_mode end
   end
   invalidate()
 end
@@ -855,6 +996,14 @@ function on_load(c)
   c = c or ctx
   if type(c.state) ~= "table" then c.state = {} end
   S = c.state
+  -- Restore the frame-skip choice (default Auto). Only the exact
+  -- values the menu writes are accepted; anything else is Auto.
+  if S.skip_mode == "auto" or S.skip_mode == 0 or S.skip_mode == 1
+    or S.skip_mode == 2 or S.skip_mode == 3 then
+    skip_mode = S.skip_mode
+  else
+    skip_mode = "auto"
+  end
   pcall(function() ctx:set_tick(TICK_MS) end)
   refresh_list()
   if type(S.last_rom) == "string" and S.last_rom ~= "" then
@@ -893,5 +1042,10 @@ if rawget(_G, "__TEST") then
     seen_names = function() return list_seen end,
     ticks = function() return tick_count end,
     frames = function() return frames end,
+    disp_frames = function() return disp_frames end,
+    skip_mode = function() return skip_mode end,
+    auto_skip = function() return auto_skip end,
+    eff_skip = function() return effective_skip() end,
+    since_full = function() return since_full end,
   }
 end

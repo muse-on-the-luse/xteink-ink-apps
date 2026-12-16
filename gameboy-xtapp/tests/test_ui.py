@@ -289,36 +289,37 @@ def main():
     rt.globals()[b"_FREEZE_CLOCK"] = False
 
     # --- menu: tap Menu zone, then Save state, Load state, Change ROM
-    # Menu rows: y0=240, row height 54. Row 2 Save state centre y=321,
-    # row 3 Load state y=375, row 6 Change ROM y=537, row 7 Exit y=591.
+    # Menu rows: y0=180, row height 54 (9 rows since Frame skip
+    # joined). Row 2 Save state centre y=258,
+    # row 3 Load state y=312, row 6 Change ROM y=474, row 7 Exit y=528.
     ev("CLEAR_TEXT")()
     ev("PRESS")(370, 762)  # Menu button
     ev("on_draw")(None, g)
     check("menu draws", b"Save state" in ev("TEXTS")(), ev("TEXTS")()[:300])
     check("menu has Exit app row", b"Exit app" in ev("TEXTS")(), ev("TEXTS")()[:300])
-    ev("TAP")(240, 321)   # Save state row (row 2)
+    ev("TAP")(240, 258)   # Save state row (row 2)
     check("save state written", ev("FILEHAS")(b"test.state"),
           f"len={ev('FILELEN')(b'test.state')}")
     ev("PRESS")(370, 762)  # reopen menu
-    ev("TAP")(240, 375)   # Load state row (row 3)
+    ev("TAP")(240, 312)   # Load state row (row 3)
     check("load state handled", api[b"screen"]() == b"play", str(api[b"screen"]()))
     ev("PRESS")(370, 762)  # reopen menu
-    ev("TAP")(240, 537)   # Change ROM row (row 6)
+    ev("TAP")(240, 474)   # Change ROM row (row 6)
     check("change ROM returns to list", api[b"screen"]() == b"list", str(api[b"screen"]()))
 
     # --- menu Exit row calls ctx:quit() (the X4 Pro has no Back button)
     ev("TAP")(100, 110)  # reload the ROM
     check("ROM reloads for exit test", api[b"screen"]() == b"play", str(api[b"screen"]()))
     ev("PRESS")(370, 762)  # open menu
-    ev("TAP")(240, 591)   # Exit app row (row 7)
+    ev("TAP")(240, 528)   # Exit app row (row 7)
     check("menu Exit calls quit", rt.globals()[b"QUIT_CALLED"] is True)
     # back to the list for the remaining checks
     ev("PRESS")(370, 762)  # open menu again
-    ev("TAP")(240, 537)   # Change ROM row (row 6)
+    ev("TAP")(240, 474)   # Change ROM row (row 6)
     check("back on list after exit test", api[b"screen"]() == b"list", str(api[b"screen"]()))
 
     # --- menu row 8: Display toggle (1-bit is the default, 8-bit on tap)
-    # Row 8 centre y=642 (MENU_Y0=240, row height 54, row 8 at 618..666).
+    # Row 8 centre y=582 (MENU_Y0=180, row height 54, row 8 at 558..606).
     check("display defaults to 1-bit", api[b"img_mode"]() == b"gray1",
           str(api[b"img_mode"]()))
     ev("TAP")(100, 110)  # reload the ROM
@@ -328,22 +329,22 @@ def main():
     ev("on_draw")(None, g)
     check("menu shows Display row", b"Display: 1-bit" in ev("TEXTS")(),
           ev("TEXTS")()[:300])
-    ev("TAP")(240, 642)  # Display row (row 8)
+    ev("TAP")(240, 582)  # Display row (row 8)
     check("display toggles to 8-bit", api[b"img_mode"]() == b"gray8",
           str(api[b"img_mode"]()))
     ev("CLEAR_TEXT")()
     ev("on_draw")(None, g)
     check("menu stays open with 8-bit label", b"Display: 8-bit" in ev("TEXTS")(),
           ev("TEXTS")()[:300])
-    ev("TAP")(240, 642)  # toggle back
+    ev("TAP")(240, 582)  # toggle back
     check("display toggles back to 1-bit", api[b"img_mode"]() == b"gray1",
           str(api[b"img_mode"]()))
-    ev("TAP")(240, 267)  # Resume row (row 1) closes the menu
+    ev("TAP")(240, 204)  # Resume row (row 1) closes the menu
     check("display still 1-bit after menu close", api[b"img_mode"]() == b"gray1",
           str(api[b"img_mode"]()))
     # Back to the list: the sections below assume the list screen.
     ev("PRESS")(370, 762)  # open menu
-    ev("TAP")(240, 537)   # Change ROM row (row 6)
+    ev("TAP")(240, 474)   # Change ROM row (row 6)
     check("back on list after display test", api[b"screen"]() == b"list", str(api[b"screen"]()))
 
     # --- empty list is diagnostic; Refresh and Exit are real boxed

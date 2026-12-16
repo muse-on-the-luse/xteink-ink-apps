@@ -17,7 +17,8 @@ architecture knowledge; it contains no code copied from any existing emulator.
 - `tests/` — CPU/PPU unit tests (`test_gb.py`), mocked-host UI tests
   (`test_ui.py`), input/palette regression tests (`test_input.py`:
   JOYP hardware semantics, BGP/OBP + PNG shade polarity, and real ROMs
-  driven end-to-end through host-style pointer/key events), real-ROM
+  driven end-to-end through host-style pointer/key events),
+  frame-skip/APU tests (`test_frameskip.py`), real-ROM
   play-tests (`playtest_roms.py`), and the
   open-source test ROMs themselves (`tests/roms/`, see its README for
   licences). No ROM is bundled into the `.xtapp`.
@@ -87,7 +88,9 @@ button at the bottom of the list screen (well inside the screen edge).
 - **Side buttons:** up / down / left / right = D-pad, OK = A. (The side
   buttons send duplicate events; the app dedupes them.)
 - **Menu:** Resume, Save state, Load state, Save battery, Reset game,
-  Change ROM, Exit app. The game pauses while the menu is open.
+  Change ROM, Exit app, Display (1-bit/8-bit), Frame skip
+  (Auto/Off/1/2/3, default Auto — see Performance). The game pauses
+  while the menu is open.
   (The old "Back button opens the menu" line was wrong for the X4 Pro —
   there is no Back button; use the on-screen Menu button.)
 
@@ -110,11 +113,17 @@ button at the bottom of the list screen (well inside the screen edge).
   as a small grayscale PNG and decoded by the host (one draw call —
   per-pixel drawing is not possible on this host). A dithered 1-bit PNG
   is the default (menu: Display → 8-bit for the finer dither).
-- Speed: see "Performance" below. Turn-based games (2048, GB-Wordyl,
-  Pokémon-style) are the realistic fit; fast action games will feel sluggish.
-  A full e-ink refresh runs every 30 frames to clear ghosting.
-- **No audio** — the xtapp host exposes no audio API; APU registers accept
-  writes and read back 0xFF.
+- Speed: see "Performance" below. **Frame skipping is on by default**
+  (menu: Frame skip → Auto/Off/1/2/3): only every (skip+1)th emulated
+  frame is rendered and displayed, so games run much closer to real
+  speed instead of slow motion; the picture updates less often.
+  Turn-based games (2048, GB-Wordyl, Pokémon-style) are the realistic
+  fit; fast action games will feel sluggish. A full e-ink refresh runs
+  every 30 frames to clear ghosting.
+- **No audio** — the xtapp host exposes no audio API, and the core does
+  no APU simulation at all (nothing to skip: writes to $FF10–$FF26 are
+  ignored, reads return $FF so NR52 reads APU-on + all channels on,
+  wave RAM $FF30–$FF3F is plain storage).
 
 ## Performance (measured on PC, Lua 5.5 via lupa)
 
@@ -182,20 +191,86 @@ before/after):
   at 4,000 cycles and the 70 ms wall-clock budget still applies, so
   input stays responsive. The fps counter now counts emulated frames,
   not ticks with a completed frame.
+- **Frame skipping (16 Dec 2026, on by default)** — render + 1-bit PNG
+  is ~4.9 ms of the ~6.1 ms displayed frame, so displaying every frame
+  is what makes games run in slow motion. Only every (skip+1)th
+  emulated frame is now rendered/encoded/displayed; the core runs
+  every frame, so game state, timing and joypad polling are unchanged
+  (verified: displayed pictures, frame counts and cycle counts are
+  identical with and without skipping — `tests/test_frameskip.py`).
+  Measured emulated fps on PC (`tests/bench.py`, average of the four
+  ROMs): skip 0: 163, skip 1: 279 (1.7×), skip 2: 370 (2.3×),
+  skip 3: 433 (2.7×). The menu setting is **Auto** by default (fixed
+  Off/1/2/3 are in the menu too, and the choice persists).
+  **Auto retuned the same day (bug 13 below):** the first Auto chased
+  real-time emulated fps and maxed the skip on slow games -- Super
+  Mario Land read **7/1 fps at skip 3** on device. Auto now starts at
+  skip 1, caps the skip by emulated-rate band (≤1 below 20 emulated
+  fps, ≤2 below 35, tick-counted so it works with a frozen clock),
+  drops straight to the cap when a game slows, and only raises the
+  skip when the projected displayed rate stays ≥ ~5 fps. In the
+  device-regime simulation in `tests/bench.py` that roughly doubles
+  the displayed rate on slow games (synthetic LY-poll: 6.2/1.6 →
+  6.0/3.0 emu/displayed fps; synthetic HALT: 9.6/2.4 → 9.0/4.5) for a
+  small emulated-rate cost. Two caps
+  rose to match: the per-tick cycle cap is now 421,344 (6 frames —
+  real-time is 5.97 frames per 100 ms tick, so the old 3-frame cap
+  made full speed unreachable) and the frozen-clock budget is one
+  whole frame per tick (the old 20,000 cycles capped emulation at
+  ~2.85 fps whenever the host clock didn't advance, and skipping
+  cannot help there — it saves render time, not cycles). Button
+  highlights invalidate immediately on press; the screen
+  otherwise invalidates only on a new picture or the once-a-second
+  status update (invalidating every tick spent e-ink refreshes
+  redrawing the same picture), render happens at most once per tick
+  (only the last displayed frame's picture is ever shown), and the
+  full e-ink refresh now fires every 30 *displayed* frames, not
+  emulated (at skip 3 that was every ~8 displayed frames). Honest
+  expectation on the reader for a slow action game: emulated rate in
+  the high single digits, displayed roughly half that with Auto --
+  still slow motion, but no longer a 1 fps slideshow. The status line
+  shows both rates, e.g. `7/3 fps` = 7 emulated, 3 displayed (per 10
+  ticks, so per real second only if ticks keep their 100 ms pace).
+- **Busy-wait + PNG costs (16 Dec 2026, bug 13 follow-up)** — a
+  synthetic Super Mario Land-shaped ROM (`tests/synth_rom.py`: 40
+  8x16 sprites, window status bar, scrolling, VRAM streaming; we do
+  not have an SML ROM) shows why that game suffers most: busy-waiting
+  on LY/STAT instead of HALTing makes the core ~2x the HALT version
+  (5.7 vs 2.7 ms/frame PC), so frame skipping -- which only saves
+  render+PNG -- buys much less. The 1-bit PNG is a fixed 3,092 bytes
+  (stored, uncompressed) whatever the scene, so host decode does not
+  grow with busy scenes. Core fast paths for the poll loop (merged
+  `advance()` with no-boundary early-out, inlined interrupt check,
+  LDH/CP/JR handlers, LY/STAT-first IO reads, WRAM DMA copy) cut
+  synthetic LY-poll core ~17% and a 4-pixel chunk table cut 1-bit PNG
+  encode ~43% (byte-identical output, verified against the old
+  encoder on random frames).
+- **Audio** — there is nothing to skip more efficiently: the core
+  never simulated the APU. Writes to $FF10–$FF26 are ignored, reads
+  return $FF (NR52 reads APU-on + all channels on), wave RAM is plain
+  storage. An APU-write loop is the cheapest micro-benchmark in
+  `tests/bench.py` (7.8M cycles/s on PC); the register behaviour is
+  pinned by `tests/test_frameskip.py`.
 
 The emulator advances in small cycle slices (4000 cycles each) on a
 100 ms timer, with a ~70 ms wall-clock budget per tick (or a fixed
-20,000-cycle budget if the host clock is frozen). A frame is rendered as
-soon as a slice completes a VBlank. On the ESP32-S3 the interpreted Lua
+one-frame cycle budget if the host clock is frozen). A displayed frame
+is rendered as soon as a slice completes its VBlank; skipped frames
+are not rendered at all. On the ESP32-S3 the interpreted Lua
 core runs several times slower than on this PC. The PC frame cost fell
 2.1× (12.6 → 6.1 ms), so expect roughly **5–10 fps effective** on the
-device, up from ~2–5 fps — still well short of full speed (59.7 fps).
-Turn-based games (2048, GB-Wordyl, Pokémon-style) are the realistic
-fit; fast action games will still feel sluggish. The status line on the
-play screen shows `fps  f<frames> t<ticks>` (fps is now the real emulated
-rate) so the actual device speed can be read off it: frames climbing =
-emulation advancing; ticks climbing with frames frozen = frames never
-completing; neither moving = the tick itself not firing.
+device without frame skipping, up from ~2–5 fps — still well short of
+full speed (59.7 fps); with Auto frame skipping (default) lighter
+games run closer to real speed, while slow busy-wait action games
+stay in single-digit emulated fps with displayed roughly half that
+(fixed Frame skip: Off/1 in the menu trades game speed for picture
+rate). Turn-based games (2048,
+GB-Wordyl, Pokémon-style) are the realistic fit; fast action games
+will still feel sluggish. The status line on the play screen shows
+`<emu>/<displayed> fps  f<frames> t<ticks>` so the actual device speed
+can be read off it: frames climbing = emulation advancing; ticks
+climbing with frames frozen = frames never completing; neither moving
+= the tick itself not firing.
 
 **The remaining ceiling.** The wall now is the interpreter itself: every
 emulated instruction costs a Lua function dispatch plus the handler, and
@@ -361,6 +436,32 @@ minimum-duration and highlight checks for every input path. Before the
 fix that suite failed 49 checks, including both games not responding;
 after it, all pass.
 
+13. **Auto frame skip made Super Mario Land feel even slower (device,
+    16 Dec 2026).** Status line read 7/1 fps (emulated/displayed),
+    Auto settled at skip 3 (the cap). Diagnosis, reproduced with the
+    synthetic ROMs in `tests/synth_rom.py` (no SML ROM available) and
+    the device-regime simulation in `tests/bench.py`: (a) Auto's
+    objective was wrong -- chasing 45-58 emulated fps, it maxed the
+    skip on a game nowhere near target, collapsing displayed fps to
+    ~1; the game logic ran faster but the picture updated so rarely
+    it felt slower. (b) SML-shaped games are core-bound: busy-waiting
+    on LY/STAT defeats HALT fast-forward (synthetic core 5.7 vs
+    2.7 ms/frame HALT), and sprite/window/scroll scenes render ~50%
+    dearer than the test ROMs, so skipping buys little. (c) Two host
+    regressions amplified it: full e-ink refresh every 30 *emulated*
+    frames (every ~8 displayed at skip 3) and invalidate/redraw every
+    tick competing with displayed frames; encode also sits outside
+    the 70 ms tick budget, so ticks overrun and the tick-counted fps
+    overstates the real rate. Fixes: Auto retune (skip cap by
+    emulated-rate band, displayed floor, start at skip 1), full
+    refresh per 30 displayed frames, invalidate only on new
+    picture/highlight/1 s status, render once per tick, core poll-loop
+    fast paths, chunk-table 1-bit PNG. Simulation: synthetic LY-poll
+    6.2/1.6 -> 6.0/3.0 fps, HALT 9.6/2.4 -> 9.0/4.5. Not yet
+    device-verified; if Auto still feels wrong, fixed Frame skip: 1
+    (or Off) is the setting to try, and the status-line fps pair +
+    settled skip are the numbers that would settle it.
+
 ## Verified (on PC, Lua 5.5 via lupa)
 
 - `tests/test_gb.py`: CPU unit checks (ADD/SUB/ADC/SBC flags, DAA, CB
@@ -383,6 +484,14 @@ after it, all pass.
   Benchmark unchanged within noise (core+render+1-bit PNG ≈ 6.3 ms
   per displayed frame vs 6.10 ms before; the fixes are O(1) per
   press/read).
+- `tests/test_frameskip.py` (16 Dec 2026): frame-skip equivalence
+  (displayed pictures, frame and cycle counts identical at skip 0/1/3
+  on 2048 + Tuff), display cadence and encode counts at fixed skip 2,
+  Auto climbing to its cap when slow and falling to 0 when fast
+  (including with a frozen host clock), menu cycling + persistence +
+  relaunch restore, tap Start and immediate highlight with skipping
+  on, and the APU register stub ($FF10–$FF26 read $FF / writes
+  ignored, NR52, wave RAM storage). 48 checks, all pass.
 - Package: manifest validates against the Licorice loader rules; container
   header is XTAP v1, feature mask 0x2; a fixed-DEK decrypt round-trip
   through the same HMAC/AES-CTR/XTCO path the firmware uses returns
@@ -416,7 +525,7 @@ after it, all pass.
 ## Rebuild
 
 `sh build.sh` — bundles, lints, runs the test suites (test_gb,
-test_ui, test_input), packs
+test_ui, test_input, test_frameskip), packs
 `gameboy.xtapp`, and verifies the package. Needs the licorice-apps repo at
 `/tmp/licorice-apps`, the verifier at `tools/verify_xtapp.py`, and a Python
 with lupa, cryptography and pillow (`/tmp/luatest-venv` on this machine).
